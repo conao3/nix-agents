@@ -42,7 +42,6 @@ let
         unsupported "codex" name "bearerTokenFile"
       else if srv.url != null then
         {
-          type = "http";
           inherit (srv) url;
         }
         // lib.optionalAttrs (srv.bearerTokenEnvVar != null) {

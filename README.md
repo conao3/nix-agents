@@ -445,7 +445,7 @@ The module generates the operation list with `builtins.toJSON` into the store an
 
 | Server option | `claude` | `codex` | `cursor` |
 |---|---|---|---|
-| `url` | `type = "http"`, `url` | `type = "http"`, `url` | `url` |
+| `url` | `type = "http"`, `url` | `url` | `url` |
 | `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` | `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` |
 | `headers` | `headers` | `http_headers` | `headers` |
 | `bearerTokenEnvVar = "VAR"` | `headers.Authorization = "Bearer ${VAR}"` | `bearer_token_env_var` | `headers.Authorization = "Bearer ${VAR}"` |
