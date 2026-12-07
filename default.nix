@@ -84,7 +84,7 @@ let
       [ -z "$raw_path" ] && continue
       resolved_path=$raw_path
       case "$resolved_path" in
-        "~/"*) resolved_path="$HOME/''${resolved_path#~/}" ;;
+        "~/"*) resolved_path="$HOME/''${resolved_path#"~/"}" ;;
       esac
       if [ ! -r "$resolved_path" ]; then
         printf 'WARN: nix-agents: bearerTokenFile %s is not readable; keeping placeholder\n' "$resolved_path" >&2
