@@ -185,6 +185,9 @@ let
                     "claude"
                     "codex"
                     "cursor"
+                    "opencode"
+                    "devin"
+                    "agy"
                   ];
                   description = "Shape of each rendered server entry.";
                 };
@@ -316,9 +319,11 @@ let
         default = null;
         example = "~/.config/flovia/key";
         description = ''
-          File holding the bearer token, read by the agent on each connection.
-          The value is a path, never the token. Only the `claude` format can
-          render it.
+          File holding the bearer token. The value stored in the Nix store is
+          only this path, never the token. For the `claude` format, a generated
+          `headersHelper` reads the file on each connection; for other formats,
+          activation reads the file into the authorization header and writes
+          the target with mode 0600 (requires `merge` or `overwrite`, not `link`).
         '';
       };
       enableFor = mkOption {

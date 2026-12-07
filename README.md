@@ -32,8 +32,8 @@ $ codex.personal    # runs codex with CODEX_HOME=~/.agents/.codex.personal
 ## What it solves
 
 - **Several instances of one agent.** Each instance is an executable such as `claude.work` that runs the agent with its own configuration directory (`CLAUDE_CONFIG_DIR=~/.agents/.claude.work`). Accounts, credentials and state stay apart, and instances of the same agent can still share 1 directory for projects, history and settings.
-- **One MCP server list for all your agents.** You declare MCP servers once in `programs.agents.mcpServers`, and the module renders them into each agent's own format: Claude Code's `settings.json` and `.claude.json`, Codex's `config.toml`, cursor-agent's `mcp.json`.
-- **Secrets outside the Nix store.** You give a server's credential as an environment variable name (`bearerTokenEnvVar`) or a file path (`bearerTokenFile`). For Claude Code, a generated `headersHelper` command reads the file at connection time. The store holds the name or the path and nothing more.
+- **One MCP server list for all your agents.** You declare MCP servers once in `programs.agents.mcpServers`, and the module renders them into each agent's own format: Claude Code (`claude`), Codex (`codex`), cursor-agent (`cursor`), OpenCode (`opencode`), Devin (`devin`), and Antigravity (`agy`).
+- **Secrets outside the Nix store.** You give a server's credential as an environment variable name (`bearerTokenEnvVar`) or a file path (`bearerTokenFile`). For Claude Code, a generated `headersHelper` command reads the file at connection time; for other formats, activation resolves the file into the target with mode `0600`. The store holds only the name or path.
 - **Agents that rewrite their own configuration.** Agents write to the same files you want to manage (`settings.json`, `.claude.json`, `config.toml`). A read-only store symlink breaks them, and a fresh copy on each switch discards what they wrote. Each managed file picks a `strategy`: `merge` applies the keys you declare to the existing file on activation and leaves the rest, `overwrite` replaces the file with a fresh copy, and `link` keeps the usual read-only symlink.
 
 The upstream home-manager modules `programs.claude-code`, `programs.codex` and `programs.mcp` manage 1 configuration directory per agent, and by default they link its files from the store. With `mutableSettings` ([claude-code](https://github.com/nix-community/home-manager/blob/5f5abf5eb8de62d954232f3797b5bf4505656b91/modules/programs/claude-code/options.nix#L34-L46), [codex](https://github.com/nix-community/home-manager/blob/5f5abf5eb8de62d954232f3797b5bf4505656b91/modules/programs/codex/options.nix#L26-L36)), they merge the declared settings into a writable `settings.json` or `config.toml`. They leave `~/.claude.json` to Claude Code. Reach for `nix-agents` when you need several instances, shared directories, or a managed `.claude.json`.
@@ -47,7 +47,7 @@ The upstream home-manager modules `programs.claude-code`, `programs.codex` and `
 | pi | `pi-coding-agent` | `PI_CODING_AGENT_DIR` | | `AGENTS.md` | |
 | cursor-agent | `cursor-cli` (unfree) | `CURSOR_HOME` | | `AGENTS.md` | `cursor`: `mcp.json` (key `mcpServers`) |
 
-The module doesn't hard-code these agents. Each one is an entry in `programs.agents.types` with an executable and the variable that selects its configuration directory, and the table lists the values the examples below use. You can add any agent that reads its configuration directory from an environment variable the same way; MCP rendering covers the 3 formats above.
+The module doesn't hard-code these agents. Each one is an entry in `programs.agents.types` with an executable and the variable that selects its configuration directory, and the table lists the values the examples below use. You can add any agent that reads its configuration directory from an environment variable the same way; MCP rendering covers `claude`, `codex`, `cursor`, `opencode`, `devin`, and `agy`.
 
 This configuration declares all 4:
 
@@ -443,13 +443,13 @@ The module generates the operation list with `builtins.toJSON` into the store an
 
 `types.<t>.mcp = { format; key; files; }` names the format, the top-level key and the managed files that receive the servers. A server goes to each type with `mcp` set unless `enableFor` lists the types.
 
-| Server option | `claude` | `codex` | `cursor` |
-|---|---|---|---|
-| `url` | `type = "http"`, `url` | `url` | `url` |
-| `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` | `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` |
-| `headers` | `headers` | `http_headers` | `headers` |
-| `bearerTokenEnvVar = "VAR"` | `headers.Authorization = "Bearer ${VAR}"` | `bearer_token_env_var` | `headers.Authorization = "Bearer ${VAR}"` |
-| `bearerTokenFile = "path"` | `headersHelper` reading `path` | evaluation error | evaluation error |
+| Server option | `claude` | `codex` | `cursor` | `opencode` | `devin` | `agy` |
+|---|---|---|---|---|---|---|
+| `url` | `type = "http"`, `url` | `url` | `url` | `type = "remote"`, `url`, `oauth = false` | `transport = "http"`, `url` | `disabled = false`, `serverUrl` |
+| `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` | `command`, `args`, `env` | `type = "stdio"`, `command`, `args`, `env` | `type = "local"`, `command = [command] ++ args`, `environment` | `transport = "stdio"`, `command`, `args`, `env` | `disabled = false`, `command`, `args`, `env` |
+| `headers` | `headers` | `http_headers` | `headers` | `headers` | `headers` | `headers` |
+| `bearerTokenEnvVar = "VAR"` | `headers.Authorization = "Bearer ${VAR}"` | `bearer_token_env_var` | `headers.Authorization = "Bearer ${VAR}"` | `headers.Authorization = "Bearer {env:VAR}"` | `headers.Authorization = "Bearer ${VAR}"` | `headers.Authorization = "Bearer ${VAR}"` |
+| `bearerTokenFile = "path"` | `headersHelper` reading `path` | resolved at activation into `http_headers.Authorization` (mode `0600`) | resolved at activation into `headers.Authorization` (mode `0600`) | resolved at activation into `headers.Authorization` (mode `0600`) | resolved at activation into `headers.Authorization` (mode `0600`) | resolved at activation into `headers.Authorization` (mode `0600`) |
 
 `${VAR}` inside `url` or `headers` passes through unchanged for agents that expand it themselves.
 
@@ -509,7 +509,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `share.history.file` | string | `"history.jsonl"` | JSON Lines file merged across instances. |
 | `share.history.sortKey` | string | `".timestamp"` | jq expression the merged history is sorted by. |
 | `share.keepFirst` | list of strings | `[ "*.sqlite" "*.sqlite-shm" "*.sqlite-wal" ]` | Patterns for which the first copy wins. |
-| `mcp` | null or `{ format; key; files; }` | `null` | `format` is `"claude"`, `"codex"` or `"cursor"`; `key` is the top-level key; `files` are names in `files`. |
+| `mcp` | null or `{ format; key; files; }` | `null` | `format` is `"claude"`, `"codex"`, `"cursor"`, `"opencode"`, `"devin"` or `"agy"`; `key` is the top-level key; `files` are names in `files`. |
 | `files` | attribute set of file submodules | `{ }` | Managed files, see below. |
 
 ### `types.<type>.files.<name>`
@@ -547,7 +547,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `env` | attribute set of strings | `{ }` | Environment of `command`. |
 | `headers` | attribute set of strings | `{ }` | HTTP headers. |
 | `bearerTokenEnvVar` | null or string | `null` | Name of the variable holding the bearer token. |
-| `bearerTokenFile` | null or string | `null` | Path of the file holding the bearer token (`~` allowed); `claude` format only. |
+| `bearerTokenFile` | null or string | `null` | Path of the file holding the bearer token (`~` allowed); `headersHelper` for `claude`, resolved at activation with mode `0600` for other formats. |
 | `enableFor` | list of strings | every type with `mcp` | Types that receive the server. |
 | `service` | null or `{ description; execStart; }` | `null` | Run the server as the systemd user service `<name>-mcp` (Linux). |
 

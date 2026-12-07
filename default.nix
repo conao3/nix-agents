@@ -68,6 +68,37 @@ let
         agentsLib.resolve (fileSettings typeName t fileName file target)
       );
 
+  agentsResolveTokens = pkgs.writeShellScript "agents-resolve-tokens" ''
+    set -euo pipefail
+    json=$(${pkgs.coreutils}/bin/cat)
+    paths=$(printf '%s' "$json" | ${lib.getExe pkgs.jq} -r '
+      [.. | strings | select(contains("__NIX_AGENTS_BEARER_TOKEN_FILE__:"))]
+      | map(split("__NIX_AGENTS_BEARER_TOKEN_FILE__:")[1] | split("__")[0])
+      | unique[]
+    ' 2>/dev/null || true)
+    if [ -z "$paths" ]; then
+      printf '%s' "$json"
+      exit 0
+    fi
+    while IFS= read -r raw_path; do
+      [ -z "$raw_path" ] && continue
+      resolved_path=$raw_path
+      case "$resolved_path" in
+        "~/"*) resolved_path="$HOME/''${resolved_path#~/}" ;;
+      esac
+      if [ ! -r "$resolved_path" ]; then
+        printf 'WARN: nix-agents: bearerTokenFile %s is not readable; keeping placeholder\n' "$resolved_path" >&2
+        continue
+      fi
+      token=$(${pkgs.coreutils}/bin/tr -d ' \t\r\n' < "$resolved_path")
+      marker="__NIX_AGENTS_BEARER_TOKEN_FILE__:''${raw_path}__"
+      json=$(printf '%s' "$json" | ${lib.getExe pkgs.jq} --arg m "$marker" --arg t "$token" '
+        walk(if type == "string" then (split($m) | join($t)) else . end)
+      ')
+    done <<< "$paths"
+    printf '%s' "$json"
+  '';
+
   agentsMerge = pkgs.writeShellScript "agents-merge" ''
     set -euo pipefail
     format=$1
@@ -75,6 +106,7 @@ let
     ops=$3
     label=$4
     warnFile=$5
+    hasSecrets=$6
     ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$target")"
     if [ ! -f "$target" ] || [ ! -s "$target" ]; then
       current='{}'
@@ -90,32 +122,72 @@ let
     if [ -n "$warnings" ]; then
       printf '%s\n' "$warnings" >> "$warnFile"
     fi
+    result=$(printf '%s' "$out" | ${lib.getExe pkgs.jq} '.result')
+    if [ "$hasSecrets" = 1 ]; then
+      result=$(printf '%s' "$result" | ${agentsResolveTokens})
+      mode=0600
+    else
+      mode=0644
+    fi
     if [ "$format" = toml ]; then
-      printf '%s' "$out" | ${lib.getExe pkgs.jq} '.result' \
+      printf '%s' "$result" \
         | ${pkgs.remarshal}/bin/remarshal -f json -t toml > "$tmp"
     else
-      printf '%s' "$out" | ${lib.getExe pkgs.jq} '.result' > "$tmp"
+      printf '%s' "$result" > "$tmp"
     fi
-    ${pkgs.coreutils}/bin/chmod 0644 "$tmp"
+    ${pkgs.coreutils}/bin/chmod "$mode" "$tmp"
     ${pkgs.coreutils}/bin/mv -T "$tmp" "$target"
   '';
+
+  agentsOverwrite = pkgs.writeShellScript "agents-overwrite" ''
+    set -euo pipefail
+    format=$1
+    target=$2
+    src=$3
+    hasSecrets=$4
+    ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$target")"
+    if [ "$hasSecrets" = 1 ]; then
+      tmp=$(${pkgs.coreutils}/bin/mktemp "$(${pkgs.coreutils}/bin/dirname "$target")/.agents-overwrite.XXXXXX")
+      if [ "$format" = toml ]; then
+        ${lib.getExe pkgs.yq-go} -p toml -o json "$src" \
+          | ${agentsResolveTokens} \
+          | ${pkgs.remarshal}/bin/remarshal -f json -t toml > "$tmp"
+      else
+        ${agentsResolveTokens} < "$src" > "$tmp"
+      fi
+      ${pkgs.coreutils}/bin/chmod 0600 "$tmp"
+      ${pkgs.coreutils}/bin/rm -f "$target"
+      ${pkgs.coreutils}/bin/mv -T "$tmp" "$target"
+    else
+      ${pkgs.coreutils}/bin/rm -f "$target"
+      ${pkgs.coreutils}/bin/install -m 0644 "$src" "$target"
+    fi
+  '';
+
+  hasTokenFileFor =
+    typeName: t: fileName:
+    t.mcp != null
+    && t.mcp.format != "claude"
+    && builtins.elem fileName t.mcp.files
+    && lib.any (srv: srv.bearerTokenFile != null && builtins.elem typeName srv.enableFor) (
+      lib.attrValues cfg.mcpServers
+    );
 
   activationFor =
     typeName: t: fileName: file: target:
     let
       path = ''"$HOME/${target}"'';
+      hasSecrets = if hasTokenFileFor typeName t fileName then "1" else "0";
       ops = pkgs.writeText "${storeName "${typeName}-${fileName}"}-ops.json" (
         builtins.toJSON (agentsLib.flatten file.onConflict (fileSettings typeName t fileName file target))
       );
     in
     if file.strategy == "merge" then
-      ''${agentsMerge} ${file.format} ${path} ${ops} ${lib.escapeShellArg "${typeName} settings"} "$warnFile"''
+      ''${agentsMerge} ${file.format} ${path} ${ops} ${lib.escapeShellArg "${typeName} settings"} "$warnFile" ${hasSecrets}''
     else
-      ''
-        mkdir -p "$(dirname ${path})"
-        rm -f ${path}
-        ${pkgs.coreutils}/bin/install -m 0644 ${generated typeName t fileName file target} ${path}
-      '';
+      "${agentsOverwrite} ${file.format} ${path} ${
+        generated typeName t fileName file target
+      } ${hasSecrets}";
 
   perTarget =
     f:
@@ -244,6 +316,15 @@ in
               message = "programs.agents.mcpServers.${name}.enableFor: type '${typeName}' has no mcp output";
             }) srv.enableFor
           ) cfg.mcpServers
+        )
+        ++ lib.concatLists (
+          lib.mapAttrsToList (
+            typeName: t:
+            lib.mapAttrsToList (fileName: file: {
+              assertion = !(file.strategy == "link" && hasTokenFileFor typeName t fileName);
+              message = "programs.agents.types.${typeName}.files.${fileName}: bearerTokenFile cannot be resolved with strategy = \"link\"; use \"merge\" or \"overwrite\"";
+            }) t.files
+          ) cfg.types
         )
         ++ lib.concatLists (
           lib.mapAttrsToList (

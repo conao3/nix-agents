@@ -2,13 +2,22 @@
 let
   shellWord = s: if builtins.match "[A-Za-z0-9_./~-]+" s != null then s else lib.escapeShellArg s;
 
-  bearerHeaders =
-    srv:
-    lib.optionalAttrs (srv.bearerTokenEnvVar != null) {
-      Authorization = "Bearer \${${srv.bearerTokenEnvVar}}";
-    };
+  tokenFilePlaceholder = path: "__NIX_AGENTS_BEARER_TOKEN_FILE__:${path}__";
 
-  allHeaders = srv: srv.headers // bearerHeaders srv;
+  bearerHeaders =
+    {
+      envFormat ? var: "\${${var}}",
+      allowTokenFile ? false,
+    }:
+    srv:
+    if allowTokenFile && srv.bearerTokenFile != null then
+      { Authorization = "Bearer ${tokenFilePlaceholder srv.bearerTokenFile}"; }
+    else if srv.bearerTokenEnvVar != null then
+      { Authorization = "Bearer ${envFormat srv.bearerTokenEnvVar}"; }
+    else
+      { };
+
+  allHeaders = opts: srv: srv.headers // bearerHeaders opts srv;
 
   stdio =
     srv:
@@ -17,19 +26,18 @@ let
     }
     // lib.optionalAttrs (srv.env != { }) { inherit (srv) env; };
 
-  unsupported =
-    format: name: what:
-    throw "programs.agents.mcpServers.${name}: ${what} cannot be rendered for the ${format} format; remove ${format} agents from enableFor";
-
   renderers = {
     claude =
-      name: srv:
+      _: srv:
+      let
+        headers = allHeaders { } srv;
+      in
       if srv.url != null then
         {
           type = "http";
           inherit (srv) url;
         }
-        // lib.optionalAttrs (allHeaders srv != { }) { headers = allHeaders srv; }
+        // lib.optionalAttrs (headers != { }) { inherit headers; }
         // lib.optionalAttrs (srv.bearerTokenFile != null) {
           headersHelper = "printf '{\"Authorization\":\"Bearer %s\"}' \"$(tr -d ' \\t\\r\\n' < ${shellWord srv.bearerTokenFile})\"";
         }
@@ -37,28 +45,84 @@ let
         { type = "stdio"; } // stdio srv;
 
     codex =
-      name: srv:
-      if srv.bearerTokenFile != null then
-        unsupported "codex" name "bearerTokenFile"
-      else if srv.url != null then
+      _: srv:
+      let
+        httpHeaders =
+          srv.headers
+          // lib.optionalAttrs (srv.bearerTokenFile != null) {
+            Authorization = "Bearer ${tokenFilePlaceholder srv.bearerTokenFile}";
+          };
+      in
+      if srv.url != null then
         {
           inherit (srv) url;
         }
-        // lib.optionalAttrs (srv.bearerTokenEnvVar != null) {
+        // lib.optionalAttrs (srv.bearerTokenFile == null && srv.bearerTokenEnvVar != null) {
           bearer_token_env_var = srv.bearerTokenEnvVar;
         }
-        // lib.optionalAttrs (srv.headers != { }) { http_headers = srv.headers; }
+        // lib.optionalAttrs (httpHeaders != { }) { http_headers = httpHeaders; }
       else
         stdio srv;
 
     cursor =
-      name: srv:
-      if srv.bearerTokenFile != null then
-        unsupported "cursor" name "bearerTokenFile"
-      else if srv.url != null then
-        { inherit (srv) url; } // lib.optionalAttrs (allHeaders srv != { }) { headers = allHeaders srv; }
+      _: srv:
+      let
+        headers = allHeaders { allowTokenFile = true; } srv;
+      in
+      if srv.url != null then
+        { inherit (srv) url; } // lib.optionalAttrs (headers != { }) { inherit headers; }
       else
         { type = "stdio"; } // stdio srv;
+
+    opencode =
+      _: srv:
+      let
+        headers = allHeaders {
+          envFormat = var: "{env:${var}}";
+          allowTokenFile = true;
+        } srv;
+      in
+      if srv.url != null then
+        {
+          type = "remote";
+          inherit (srv) url;
+          oauth = false;
+        }
+        // lib.optionalAttrs (headers != { }) { inherit headers; }
+      else
+        {
+          type = "local";
+          command = [ srv.command ] ++ srv.args;
+        }
+        // lib.optionalAttrs (srv.env != { }) { environment = srv.env; };
+
+    devin =
+      _: srv:
+      let
+        headers = allHeaders { allowTokenFile = true; } srv;
+      in
+      if srv.url != null then
+        {
+          transport = "http";
+          inherit (srv) url;
+        }
+        // lib.optionalAttrs (headers != { }) { inherit headers; }
+      else
+        { transport = "stdio"; } // stdio srv;
+
+    agy =
+      _: srv:
+      let
+        headers = allHeaders { allowTokenFile = true; } srv;
+      in
+      if srv.url != null then
+        {
+          disabled = false;
+          serverUrl = srv.url;
+        }
+        // lib.optionalAttrs (headers != { }) { inherit headers; }
+      else
+        { disabled = false; } // stdio srv;
   };
 in
 {

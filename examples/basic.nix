@@ -92,6 +92,41 @@
           strategy = "overwrite";
         };
       };
+      opencode = {
+        executable = "${pkgs.hello}/bin/hello";
+        envVar = "OPENCODE_CONFIG_DIR";
+        homeDir = ".config/opencode";
+        mcp = {
+          format = "opencode";
+          key = "mcp";
+          files = [ "opencode.json" ];
+        };
+        files."opencode.json" = { };
+      };
+      devin = {
+        executable = "${pkgs.hello}/bin/hello";
+        envVar = "DEVIN_HOME";
+        homeDir = ".config/devin";
+        mcp = {
+          format = "devin";
+          key = "mcpServers";
+          files = [ "mcp_config.json" ];
+        };
+        files."mcp_config.json" = { };
+      };
+      agy = {
+        executable = "${pkgs.hello}/bin/hello";
+        envVar = "GEMINI_HOME";
+        homeDir = ".gemini";
+        mcp = {
+          format = "agy";
+          key = "mcpServers";
+          files = [ "config/mcp_config.json" ];
+        };
+        files."config/mcp_config.json" = {
+          strategy = "overwrite";
+        };
+      };
     };
 
     instances = {
@@ -106,6 +141,9 @@
         "-p alt"
       ];
       "cursor-agent.personal" = { };
+      "opencode.personal" = { };
+      "devin.personal" = { };
+      "agy.personal" = { };
     };
 
     aliases.cursor-agent = "cursor-agent.personal";
@@ -119,7 +157,6 @@
       vault = {
         url = "https://vault.example.com/mcp";
         bearerTokenFile = "~/.config/vault/key";
-        enableFor = [ "claude" ];
       };
       local = {
         url = "http://127.0.0.1:3733/mcp";
