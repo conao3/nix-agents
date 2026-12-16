@@ -19,9 +19,12 @@ let
   sharedInstancesOf =
     typeName:
     lib.filterAttrs (_: inst: cfg.types.${typeName}.share.enable && inst.share) (instancesOf typeName);
+  knownInstances = lib.filterAttrs (_: inst: cfg.types ? ${inst.type}) cfg.instances;
   standaloneInstances = lib.filterAttrs (
     _: inst: !(cfg.types.${inst.type}.share.enable && inst.share)
-  ) cfg.instances;
+  ) knownInstances;
+  sharingTypes = lib.filterAttrs (_: t: t.share.enable) cfg.types;
+  homePath = agentsLib.homePath;
 
   configDirsOf =
     t: lib.optional (t.homeDir != null) t.homeDir ++ lib.optional t.share.enable t.share.dir;
@@ -176,7 +179,7 @@ let
   activationFor =
     typeName: t: fileName: file: target:
     let
-      path = ''"$HOME/${target}"'';
+      path = homePath target;
       hasSecrets = if hasTokenFileFor typeName t fileName then "1" else "0";
       ops = pkgs.writeText "${storeName "${typeName}-${fileName}"}-ops.json" (
         builtins.toJSON (agentsLib.flatten file.onConflict (fileSettings typeName t fileName file target))
@@ -249,13 +252,30 @@ let
       executable,
       envVar,
       dir,
+      env,
+      extraArgs,
       makeWrapperArgs,
     }:
-    pkgs.runCommand name { buildInputs = [ pkgs.makeWrapper ]; } ''
-      makeWrapper ${executable} $out/bin/${name} \
-        --run 'export ${envVar}="$HOME/${dir}"'${
-          lib.optionalString (makeWrapperArgs != [ ]) " ${lib.escapeShellArgs makeWrapperArgs}"
-        }
+    let
+      args = [
+        "--run"
+        "export ${envVar}=${homePath dir}"
+      ]
+      ++ lib.concatLists (
+        lib.mapAttrsToList (key: value: [
+          "--set"
+          key
+          value
+        ]) env
+      )
+      ++ lib.concatMap (arg: [
+        "--add-flag"
+        arg
+      ]) extraArgs
+      ++ makeWrapperArgs;
+    in
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+      makeWrapper ${lib.escapeShellArg executable} "$out/bin/${name}" ${lib.escapeShellArgs args}
     '';
 
   wrapperPackages = lib.concatLists (
@@ -267,7 +287,7 @@ let
       lib.optional inst.wrapper.enable (mkWrapper {
         inherit name;
         inherit (t) executable envVar;
-        inherit (inst) dir;
+        inherit (inst) dir env extraArgs;
         inherit (inst.wrapper) makeWrapperArgs;
       })
       ++ lib.mapAttrsToList (
@@ -276,14 +296,21 @@ let
           name = exeName;
           executable = if w.executable != null then w.executable else t.executable;
           inherit (t) envVar;
-          inherit (inst) dir;
+          inherit (inst) dir env extraArgs;
           inherit (w) makeWrapperArgs;
         }
       ) inst.extraWrappers
-    ) cfg.instances
+    ) knownInstances
   );
 
-  quote = s: ''"${s}"'';
+  validationAssertions = import ./validation.nix {
+    inherit
+      lib
+      cfg
+      sharingTypes
+      knownInstances
+      ;
+  };
 in
 {
   imports = [ ./options.nix ];
@@ -296,14 +323,11 @@ in
     }
     (lib.mkIf cfg.enable {
       assertions =
-        lib.mapAttrsToList (name: inst: {
-          assertion = cfg.types ? ${inst.type};
-          message = "programs.agents.instances.${name}: unknown type '${inst.type}'";
-        }) cfg.instances
+        validationAssertions
         ++ lib.mapAttrsToList (name: inst: {
           assertion = !(cfg.types.${inst.type}.share.enable && inst.share) || inst.instructions == null;
           message = "programs.agents.instances.${name}: instructions of a shared instance come from programs.agents.instructions";
-        }) cfg.instances
+        }) knownInstances
         ++ lib.mapAttrsToList (name: srv: {
           assertion = (srv.url == null) != (srv.command == null);
           message = "programs.agents.mcpServers.${name}: set exactly one of url and command";
@@ -340,18 +364,18 @@ in
         wrapperPackages
         ++ lib.filter (p: p != null) (lib.mapAttrsToList (_: t: t.package) cfg.types)
         ++ lib.mapAttrsToList (
-          name: target: pkgs.writeShellScriptBin name ''exec ${target} "$@"''
+          name: target: pkgs.writeShellScriptBin name ''exec -- ${lib.escapeShellArg target} "$@"''
         ) cfg.aliases;
 
       home.file = instructionFiles // linkedFiles;
 
       home.activation.agentsDirs = lib.hm.dag.entryAfter [ "writeBoundary" ] (
-        lib.concatMapStringsSep "\n" (dir: "mkdir -p ${quote "$HOME/${dir}"}") (
+        lib.concatMapStringsSep "\n" (dir: "mkdir -p ${homePath dir}") (
           [
             cfg.baseDir
             cfg.common.dir
           ]
-          ++ lib.mapAttrsToList (_: t: t.share.dir) (lib.filterAttrs (_: t: t.share.enable) cfg.types)
+          ++ lib.mapAttrsToList (_: t: t.share.dir) sharingTypes
           ++ lib.mapAttrsToList (_: inst: inst.dir) cfg.instances
         )
       );
@@ -366,16 +390,17 @@ in
             lib.concatMapStringsSep "\n" (
               f:
               let
-                path = quote "$HOME/${cfg.common.dir}/${f}";
+                path = homePath "${cfg.common.dir}/${f}";
               in
               ''
                 if [ ! -f ${path} ]; then
+                  mkdir -p "$(dirname ${path})"
                   touch ${path}
                 fi
               ''
             ) cfg.common.ensureFiles
             + lib.concatMapStringsSep "\n" (
-              d: "mkdir -p ${quote "$HOME/${cfg.common.dir}/${d}"}"
+              d: "mkdir -p ${homePath "${cfg.common.dir}/${d}"}"
             ) cfg.common.directories
           );
 
@@ -393,13 +418,13 @@ in
                   instructions = lib.optional (cfg.instructions != null) t.instructionsFile;
                 in
                 mkShare {
-                  sharedDir = "$HOME/${t.share.dir}";
-                  profileDirs = lib.mapAttrsToList (_: inst: "$HOME/${inst.dir}") (sharedInstancesOf typeName);
+                  sharedDir = t.share.dir;
+                  profileDirs = lib.mapAttrsToList (_: inst: inst.dir) (sharedInstancesOf typeName);
                   inherit (t.share) exclude history keepFirst;
                   forceLinks = lib.unique (t.share.forceLinks ++ instructions ++ configScopedNames t);
                   discard = lib.unique (t.share.discard ++ instructions);
                 }
-              ) (lib.filterAttrs (_: t: t.share.enable) cfg.types)
+              ) sharingTypes
             )
           );
 
@@ -411,7 +436,7 @@ in
             "agentsShare"
           ]
           ''
-            warnFile=${quote "$HOME/${cfg.warningsFile}"}
+            warnFile=${homePath cfg.warningsFile}
             mkdir -p "$(dirname "$warnFile")"
             rm -f "$warnFile"
             ${lib.concatStringsSep "\n" activeFiles}

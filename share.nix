@@ -10,108 +10,123 @@
 }:
 let
   coreutils = "${pkgs.coreutils}/bin";
-  casePattern = names: if names == [ ] then ''""'' else lib.concatStringsSep " | " names;
-  excludeCase = casePattern exclude;
-  keepFirstCase = casePattern keepFirst;
-  discardCond =
-    if discard == [ ] then
-      "false"
-    else
-      lib.concatMapStringsSep " || " (n: ''[ "$e" = "${n}" ]'') discard;
+  inherit (import ./lib.nix { inherit lib; }) homePath;
+  historyQuery = "map(select(type == \"object\")) | unique | sort_by(${history.sortKey} // 0) | .[]";
 in
 ''
-  shared="${sharedDir}"
+  shared=${homePath sharedDir}
   mkdir -p "$shared"
-  backupRoot="${sharedDir}.backup-$(${coreutils}/date +%Y%m%d-%H%M%S)"
-  profiles=(${lib.concatMapStringsSep " " (d: ''"${d}"'') profileDirs})
+  backupRoot="$shared.backup-$(${coreutils}/date +%Y%m%d-%H%M%S)"
+  profiles=(${lib.concatMapStringsSep " " homePath profileDirs})
+  excludePatterns=(${lib.escapeShellArgs exclude})
+  keepFirstPatterns=(${lib.escapeShellArgs keepFirst})
+  forceLinks=(${lib.escapeShellArgs forceLinks})
+  discardNames=(${lib.escapeShellArgs discard})
+
+  agentsMatchesPattern() {
+    local name="$1" pattern
+    shift
+    for pattern in "''${@}"; do
+      [[ "$name" == $pattern ]] && return 0
+    done
+    return 1
+  }
+
+  agentsMatchesName() {
+    local name="$1" candidate
+    shift
+    for candidate in "''${@}"; do
+      [[ "$name" == "$candidate" ]] && return 0
+    done
+    return 1
+  }
+
   shopt -s dotglob nullglob
   for p in "''${profiles[@]}"; do
     [ -d "$p" ] || continue
     for path in "$p"/*; do
       e="$(${coreutils}/basename "$path")"
-      case "$e" in
-        ${excludeCase})
-          if [ -L "$path" ]; then
-            link="$(${coreutils}/readlink "$path")"
-            if [ "''${link#"$shared"/}" != "$link" ]; then
-              if [ -f "$path" ]; then
-                ${coreutils}/cp --remove-destination "$link" "$path"
-              else
-                ${coreutils}/rm -f "$path"
-              fi
+      if agentsMatchesPattern "$e" "''${excludePatterns[@]}"; then
+        if [ -L "$path" ]; then
+          link="$(${coreutils}/readlink "$path")"
+          if [ "''${link#"$shared"/}" != "$link" ]; then
+            if [ -f "$path" ]; then
+              ${coreutils}/cp --remove-destination "$link" "$path"
+            else
+              ${coreutils}/rm -f "$path"
             fi
           fi
-          continue
-          ;;
-      esac
+        fi
+        continue
+      fi
       target="$shared/$e"
       if [ -L "$path" ]; then
-        ${coreutils}/ln -sfn "$target" "$path"
+        ${coreutils}/ln -sfnT "$target" "$path"
         continue
       fi
       if [ -d "$path" ]; then
         if [ ! -e "$target" ]; then
           ${coreutils}/mv "$path" "$target"
         else
+          # Never remove the source directory unless one copy succeeds.
           ${coreutils}/cp -anl "$path/." "$target/" 2>/dev/null \
-            || ${coreutils}/cp -an "$path/." "$target/" 2>/dev/null || true
+            || ${coreutils}/cp -an "$path/." "$target/"
           ${coreutils}/rm -rf "$path"
         fi
       else
         bdir="$backupRoot/$(${coreutils}/basename "$p")"
         mkdir -p "$bdir"
-        ${coreutils}/cp -a "$path" "$bdir/" 2>/dev/null || true
-        if [ "$e" = "${history.file}" ]; then
+        ${coreutils}/cp -a "$path" "$bdir/"
+        if [ "$e" = ${lib.escapeShellArg history.file} ]; then
           tmp="$target.merge.$$"
           if [ -e "$target" ]; then
             ${coreutils}/cat "$target" "$path"
           else
             ${coreutils}/cat "$path"
           fi \
-            | ${pkgs.jq}/bin/jq -sc 'map(select(type=="object")) | unique | sort_by(${history.sortKey} // 0) | .[]' \
+            | ${pkgs.jq}/bin/jq -sc ${lib.escapeShellArg historyQuery} \
             > "$tmp" 2>/dev/null || ${coreutils}/cp "$path" "$tmp"
           ${coreutils}/mv "$tmp" "$target"
           ${coreutils}/rm -f "$path"
         else
-          case "$e" in
-            ${keepFirstCase})
-              if [ ! -e "$target" ]; then
-                ${coreutils}/mv "$path" "$target"
-              else
-                ${coreutils}/rm -f "$path"
-              fi
-              ;;
-            *)
-              if ${discardCond}; then
-                ${coreutils}/rm -f "$path"
-              elif [ ! -e "$target" ]; then
-                ${coreutils}/mv "$path" "$target"
-              elif [ "$path" -nt "$target" ]; then
-                ${coreutils}/cp -a "$path" "$target"
-                ${coreutils}/rm -f "$path"
-              else
-                ${coreutils}/rm -f "$path"
-              fi
-              ;;
-          esac
+          if agentsMatchesPattern "$e" "''${keepFirstPatterns[@]}"; then
+            if [ ! -e "$target" ]; then
+              ${coreutils}/mv "$path" "$target"
+            else
+              ${coreutils}/rm -f "$path"
+            fi
+          elif agentsMatchesName "$e" "''${discardNames[@]}"; then
+            ${coreutils}/rm -f "$path"
+          elif [ ! -e "$target" ]; then
+            ${coreutils}/mv "$path" "$target"
+          elif [ "$path" -nt "$target" ]; then
+            ${coreutils}/cp -a "$path" "$target"
+            ${coreutils}/rm -f "$path"
+          else
+            ${coreutils}/rm -f "$path"
+          fi
         fi
       fi
-      ${coreutils}/ln -sfn "$target" "$path"
+      ${coreutils}/ln -sfnT "$target" "$path"
     done
-    for req in ${lib.concatStringsSep " " forceLinks}; do
+    for req in "''${forceLinks[@]}"; do
+      # Explicitly excluded state takes precedence over requested links.
+      if agentsMatchesPattern "''${req%%/*}" "''${excludePatterns[@]}"; then
+        continue
+      fi
       ${coreutils}/mkdir -p "$(${coreutils}/dirname "$p/$req")"
       if [ "$p/$req" -ef "$shared/$req" ]; then
         continue
       fi
-      ${coreutils}/ln -sfn "$shared/$req" "$p/$req"
+      ${coreutils}/ln -sfnT "$shared/$req" "$p/$req"
     done
     for spath in "$shared"/*; do
       se="$(${coreutils}/basename "$spath")"
-      case "$se" in
-        ${excludeCase}) continue ;;
-      esac
+      if agentsMatchesPattern "$se" "''${excludePatterns[@]}"; then
+        continue
+      fi
       if [ ! -e "$p/$se" ] && [ ! -L "$p/$se" ]; then
-        ${coreutils}/ln -sfn "$spath" "$p/$se"
+        ${coreutils}/ln -sfnT "$spath" "$p/$se"
       fi
     done
   done

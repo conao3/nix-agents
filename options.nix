@@ -99,7 +99,7 @@ let
           description = "Package installed into `home.packages`.";
         };
         executable = mkOption {
-          type = types.str;
+          type = types.nonEmptyStr;
           default =
             if config.package != null then
               lib.getExe config.package
@@ -109,7 +109,7 @@ let
           description = "Program the instance wrappers exec. May point at a wrapper script.";
         };
         envVar = mkOption {
-          type = types.str;
+          type = types.strMatching "[A-Za-z_][A-Za-z0-9_]*";
           example = "CLAUDE_CONFIG_DIR";
           description = "Environment variable that selects the configuration directory.";
         };
@@ -253,6 +253,32 @@ let
             to {option}`programs.agents.instructions`.
           '';
         };
+        env = mkOption {
+          type = types.attrsOf types.str;
+          default = { };
+          example = {
+            EDITOR = "nano";
+          };
+          description = ''
+            Literal environment values exported by the main and extra
+            wrappers. Keys must be valid shell variable names and cannot
+            override the type's configuration-directory variable. Values
+            are stored in the Nix store; do not put secrets here.
+          '';
+        };
+        extraArgs = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          example = [
+            "--profile"
+            "daily work"
+          ];
+          description = ''
+            Literal default arguments for the main and extra wrappers,
+            prepended to the caller's arguments. Each list item is one
+            argument, without shell expansion.
+          '';
+        };
         wrapper = {
           enable = mkOption {
             type = types.bool;
@@ -266,7 +292,7 @@ let
             types.submodule {
               options = {
                 executable = mkOption {
-                  type = types.nullOr types.str;
+                  type = types.nullOr types.nonEmptyStr;
                   default = null;
                   description = "Program to exec. Defaults to the type's executable.";
                 };
@@ -412,7 +438,7 @@ in
       type = types.attrsOf types.str;
       default = { };
       example = {
-        pi = "pi.agent001";
+        pi = "pi.personal";
       };
       description = "Executables that exec another executable found on PATH.";
     };

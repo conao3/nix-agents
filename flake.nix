@@ -66,33 +66,41 @@
             packages = [ pkgs.gnumake ];
           };
 
-          checks.eval-minimal = evalExample "minimal" ./examples/minimal.nix;
-          checks.eval-practical = evalExample "practical" ./examples/practical.nix;
-          checks.eval-supported-agents = evalExample "supported-agents" ./examples/supported-agents.nix;
-          checks.eval-extras = evalExample "extras" ./examples/extras.nix;
-          checks.readme-examples =
-            let
-              readme = builtins.readFile ./README.md;
-              missing = builtins.filter (f: !(pkgs.lib.hasInfix (builtins.readFile f) readme)) [
-                ./examples/minimal.nix
-                ./examples/practical.nix
-                ./examples/supported-agents.nix
-                ./examples/extras.nix
-              ];
-            in
-            if missing == [ ] then
-              pkgs.writeText "readme-examples" "ok"
-            else
-              throw "README.md does not contain ${toString missing}";
+          checks =
+            (import ./tests {
+              inherit pkgs home;
+              homeManager = inputs.home-manager;
+              module = inputs.self.homeManagerModules.default;
+            })
+            // {
+              eval-minimal = evalExample "minimal" ./examples/minimal.nix;
+              eval-practical = evalExample "practical" ./examples/practical.nix;
+              eval-supported-agents = evalExample "supported-agents" ./examples/supported-agents.nix;
+              eval-extras = evalExample "extras" ./examples/extras.nix;
+              readme-examples =
+                let
+                  readme = builtins.readFile ./README.md;
+                  missing = builtins.filter (f: !(pkgs.lib.hasInfix (builtins.readFile f) readme)) [
+                    ./examples/minimal.nix
+                    ./examples/practical.nix
+                    ./examples/supported-agents.nix
+                    ./examples/extras.nix
+                  ];
+                in
+                if missing == [ ] then
+                  pkgs.writeText "readme-examples" "ok"
+                else
+                  throw "README.md does not contain ${toString missing}";
 
-          checks.example =
-            (inputs.home-manager.lib.homeManagerConfiguration {
-              inherit pkgs;
-              modules = [
-                inputs.self.homeManagerModules.default
-                ./examples/basic.nix
-              ];
-            }).activationPackage;
+              example =
+                (inputs.home-manager.lib.homeManagerConfiguration {
+                  inherit pkgs;
+                  modules = [
+                    inputs.self.homeManagerModules.default
+                    ./examples/basic.nix
+                  ];
+                }).activationPackage;
+            };
         };
     };
 }

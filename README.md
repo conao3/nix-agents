@@ -383,11 +383,22 @@ exec /nix/store/...-claude-code-.../bin/claude "$@"
 
 `types.<t>.executable` can point at any program, including a wrapper script of your own. `instances.<name>.wrapper.makeWrapperArgs` adds `makeWrapper` arguments, and `instances.<name>.extraWrappers.<exe>` creates more executables that use the same directory, such as a variant with extra flags. `aliases.<exe> = "<other exe>"` creates an executable that runs another one from `PATH`. The [extras example](#wrappers-aliases-shell-functions-and-services) uses both.
 
+Use `env` and `extraArgs` for settings that every wrapper for one instance should inherit:
+
+```nix
+instances."codex.personal" = {
+  env.EDITOR = "nano";
+  extraArgs = [ "--profile" "personal work" ];
+};
+```
+
+Both the main wrapper and any extra wrappers export `EDITOR` and prepend those two arguments. Values are literal: `"personal work"` stays one argument, and shell variables in `env` and `extraArgs` aren't expanded. Don't put secrets in either option; the wrappers are stored in the Nix store. The type's configuration-directory variable is set separately using the runtime `$HOME`. These wrappers separate the declared configuration directories; they don't sandbox the agent or relocate files that it stores elsewhere.
+
 ### Shared directories and reconciliation
 
 With `types.<t>.share.enable = true`, each activation reconciles the instances of that type (except those with `instances.<name>.share = false`) into `share.dir` (default `<baseDir>/.<type>`). The module visits the instance directories in name order:
 
-- Names in `share.exclude` stay in the instance. If one of them has become a symlink into the shared directory, the module turns it back into a regular file with the linked content.
+- Names in `share.exclude` stay in the instance, even if they also match a requested link. If one of them has become a symlink into the shared directory, the module turns it back into a regular file with the linked content.
 - Symlinks get pointed at the shared directory.
 - Directories move into the shared directory. If the shared directory already has one, the module adds the entries without overwriting.
 - Regular files get copied to `<share.dir>.backup-<timestamp>/` first, then:
@@ -468,7 +479,9 @@ Order your own steps with `lib.hm.dag.entryAfter [ "agentsDirs" ]` (or any of th
 
 ### Evaluation errors
 
-The configuration doesn't evaluate when an instance names an unknown type, a shared instance sets `instructions`, a server sets both or neither of `url` and `command`, `enableFor` names a type without `mcp`, a server uses an option its format can't express, or a `merge` file sets `source`.
+The configuration rejects unknown instance types, colliding names across enabled main wrappers, extra wrappers, and aliases, and missing declared MCP output files. Executable names start with a letter, digit, or underscore; the remaining characters can also include dots, hyphens, and plus signs. Dots in instance names separate non-empty components. Home-relative paths cannot be empty, absolute, or contain empty, `.` or `..` components. Instance directories, enabled shared directories, and the common directory cannot overlap.
+
+A shared instance cannot set its own `instructions`. An MCP server must set exactly one of `url` or `command`, and each type listed in `enableFor` must define `mcp`. A `merge` file cannot set `source`.
 
 ## Options
 
@@ -530,6 +543,8 @@ All options live under `programs.agents`. Paths are relative to the home directo
 |---|---|---|---|
 | `type` | string | text before the first `.` | Name in `types`. |
 | `dir` | string | `"<baseDir>/.<name>"` | Configuration directory. |
+| `env` | attribute set of strings | `{ }` | Literal environment values for all wrappers of this instance. Cannot override the type's configuration-directory variable. |
+| `extraArgs` | list of strings | `[ ]` | Literal arguments prepended by all wrappers of this instance. |
 | `share` | bool | `true` | Join the type's shared directory when it's enabled. |
 | `instructions` | null or path | `null` | Instructions for an instance outside a shared directory; defaults to `programs.agents.instructions`. |
 | `wrapper.enable` | bool | `true` | Install the `<name>` executable. |
@@ -563,6 +578,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 ```sh
 nix develop
 make check   # nix flake check: evaluates the examples, builds examples/basic.nix,
+             # tests validation and runs synthetic wrappers and activation steps,
              # checks that README.md contains the examples verbatim, checks formatting
 make fmt     # nix fmt
 ```

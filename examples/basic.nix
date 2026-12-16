@@ -130,7 +130,13 @@
     };
 
     instances = {
-      "claude.personal" = { };
+      "claude.personal" = {
+        env.EDITOR = "nano";
+        extraArgs = [
+          "--profile"
+          "personal work"
+        ];
+      };
       "claude.work" = { };
       "claude.worker" = {
         share = false;
