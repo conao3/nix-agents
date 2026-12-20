@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="nix-agents: a home-manager module for running coding agents as multiple instances" width="880">
+  <img src="docs/assets/banner.png" alt="agents: a home-manager module for running coding agents as multiple instances" width="880">
 </p>
 
 <p align="center"><strong>A home-manager module for running coding agents as multiple instances</strong></p>
@@ -19,7 +19,7 @@
   <a href="#options">Options</a>
 </p>
 
-# nix-agents
+# agents
 
 `nix-agents` is a [home-manager](https://github.com/nix-community/home-manager) module, `programs.agents`, that runs command-line coding agents (Claude Code, Codex, pi, cursor-agent) as several independent **instances** on 1 machine. You declare the instances, the MCP servers and the settings in Nix, and each instance gets its own executable and configuration directory:
 
