@@ -463,6 +463,13 @@ let
       makeWrapperArgs,
     }:
     let
+      target =
+        if lib.hasPrefix "${builtins.storeDir}/" executable then
+          executable
+        else
+          "${pkgs.writeShellScript "${storeName name}-exec" ''
+            exec -- ${lib.escapeShellArg executable} "$@"
+          ''}";
       args = [
         "--run"
         "export ${envVar}=${homePath dir}"
@@ -481,7 +488,7 @@ let
       ++ makeWrapperArgs;
     in
     pkgs.runCommand name { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-      makeWrapper ${lib.escapeShellArg executable} "$out/bin/${name}" ${lib.escapeShellArgs args}
+      makeWrapper ${lib.escapeShellArg target} "$out/bin/${name}" ${lib.escapeShellArgs args}
     '';
 
   wrapperPackages = lib.concatLists (
@@ -669,6 +676,7 @@ in
             Service = {
               ExecStart = srv.service.execStart;
               Restart = "on-failure";
+              RestartSec = "2s";
             };
             Install.WantedBy = [ "default.target" ];
           }

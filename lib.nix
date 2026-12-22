@@ -76,8 +76,8 @@ let
     ) (lib.filterAttrs (_: v: !(isOp v && v.${opTag} == "delete")) settings);
 in
 {
-  # Expand HOME at runtime but keep the relative suffix literal.
-  homePath = path: ''"$HOME"/${lib.escapeShellArg path}'';
+  # Expand HOME at runtime (failing if unset or empty) and keep the relative suffix literal.
+  homePath = path: ''"''${HOME:?HOME must be set}"/${lib.escapeShellArg path}'';
 
   inherit
     force
