@@ -71,10 +71,23 @@ let
         agentsLib.resolve (fileSettings typeName t fileName file target)
       );
 
+  jq = lib.getExe pkgs.jq;
+  cat = lib.getExe' pkgs.coreutils "cat";
+  chmod = lib.getExe' pkgs.coreutils "chmod";
+  cmp = lib.getExe' pkgs.diffutils "cmp";
+  dirname = lib.getExe' pkgs.coreutils "dirname";
+  mkdir = lib.getExe' pkgs.coreutils "mkdir";
+  mktemp = lib.getExe' pkgs.coreutils "mktemp";
+  mv = lib.getExe' pkgs.coreutils "mv";
+  realpath = lib.getExe' pkgs.coreutils "realpath";
+  rm = lib.getExe' pkgs.coreutils "rm";
+  stat = lib.getExe' pkgs.coreutils "stat";
+  touch = lib.getExe' pkgs.coreutils "touch";
+
   agentsResolveTokens = pkgs.writeShellScript "agents-resolve-tokens" ''
     set -euo pipefail
     tokenMap=''${1:-}
-    json=$(${lib.getExe' pkgs.coreutils "cat"})
+    json=$(${cat})
     if [ -z "$tokenMap" ] || [ ! -f "$tokenMap" ]; then
       printf '%s' "$json"
       exit 0
@@ -105,12 +118,12 @@ let
         end;
       strip_marker($m)
     '
-    count=$(${lib.getExe pkgs.jq} 'length' "$tokenMap")
+    count=$(${jq} 'length' "$tokenMap")
     i=0
     while [ "$i" -lt "$count" ]; do
-      raw_path=$(${lib.getExe pkgs.jq} -j --argjson i "$i" '.[$i].path, "x"' "$tokenMap")
+      raw_path=$(${jq} -j --argjson i "$i" '.[$i].path, "x"' "$tokenMap")
       raw_path=''${raw_path%x}
-      marker=$(${lib.getExe pkgs.jq} -j --argjson i "$i" '.[$i].placeholder, "x"' "$tokenMap")
+      marker=$(${jq} -j --argjson i "$i" '.[$i].placeholder, "x"' "$tokenMap")
       marker=''${marker%x}
       i=$((i + 1))
       resolved_path=$raw_path
@@ -120,15 +133,15 @@ let
       esac
       if [ ! -r "$resolved_path" ] || [ -d "$resolved_path" ]; then
         printf 'WARN: nix-agents: bearerTokenFile %s is not readable; omitting unresolved credential\n' "$resolved_path" >&2
-        json=$(printf '%s' "$json" | ${lib.getExe pkgs.jq} --arg m "$marker" "$stripFilter")
+        json=$(printf '%s' "$json" | ${jq} --arg m "$marker" "$stripFilter")
         continue
       fi
-      if ! ${lib.getExe pkgs.jq} -ne --rawfile t "$resolved_path" '($t | gsub("[ \t\r\n]"; "")) | length > 0' >/dev/null 2>&1; then
+      if ! ${jq} -ne --rawfile t "$resolved_path" '($t | gsub("[ \t\r\n]"; "")) | length > 0' >/dev/null 2>&1; then
         printf 'WARN: nix-agents: bearerTokenFile %s is empty; omitting unresolved credential\n' "$resolved_path" >&2
-        json=$(printf '%s' "$json" | ${lib.getExe pkgs.jq} --arg m "$marker" "$stripFilter")
+        json=$(printf '%s' "$json" | ${jq} --arg m "$marker" "$stripFilter")
         continue
       fi
-      json=$(printf '%s' "$json" | ${lib.getExe pkgs.jq} --arg m "$marker" --rawfile t "$resolved_path" '
+      json=$(printf '%s' "$json" | ${jq} --arg m "$marker" --rawfile t "$resolved_path" '
         ($t | gsub("[ \t\r\n]"; "")) as $tok
         | walk(if type == "string" then (split($m) | join($tok)) else . end)
       ')
@@ -136,72 +149,204 @@ let
     printf '%s' "$json"
   '';
 
-  agentsMerge = pkgs.writeShellScript "agents-merge" ''
-    set -euo pipefail
-    format=$1
-    target=$2
-    ops=$3
-    label=$4
-    warnFile=$5
-    hasSecrets=$6
-    tokenMap=''${7:-}
-    ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$target")"
-    if [ ! -f "$target" ] || [ ! -s "$target" ]; then
-      current='{}'
-    elif [ "$format" = toml ]; then
-      current=$(${lib.getExe pkgs.yq-go} -p toml -o json "$target")
-    else
-      current=$(${pkgs.coreutils}/bin/cat "$target")
+  modeDetectionSnippet = ''
+    is_regular=0
+    existing_mode=""
+    if [ -f "$target" ] && [ ! -L "$target" ]; then
+      is_regular=1
+      existing_mode=$(${stat} -c '%a' "$target")
+    elif [ -L "$target" ] && [ -f "$target" ]; then
+      resolved_link=$(${realpath} "$target" 2>/dev/null || true)
+      case "$resolved_link" in
+        ${lib.escapeShellArg "${builtins.storeDir}/"}*) existing_mode=0644 ;;
+        *) existing_mode=$(${stat} -L -c '%a' "$target") ;;
+      esac
     fi
-    out=$(printf '%s' "$current" \
-      | ${lib.getExe pkgs.jq} --slurpfile ops "$ops" --arg label "$label" --arg target "$target" -f ${./merge.jq})
-    tmp=$(${pkgs.coreutils}/bin/mktemp "$(${pkgs.coreutils}/bin/dirname "$target")/.agents-merge.XXXXXX")
-    warnings=$(printf '%s' "$out" | ${lib.getExe pkgs.jq} -r '.warnings[]')
-    if [ -n "$warnings" ]; then
-      printf '%s\n' "$warnings" >> "$warnFile"
-    fi
-    result=$(printf '%s' "$out" | ${lib.getExe pkgs.jq} '.result')
+
     if [ "$hasSecrets" = 1 ]; then
-      result=$(printf '%s' "$result" | ${agentsResolveTokens} "$tokenMap")
       mode=0600
+    elif [ -n "$existing_mode" ]; then
+      mode=$existing_mode
     else
       mode=0644
     fi
-    if [ "$format" = toml ]; then
-      printf '%s' "$result" \
-        | ${pkgs.remarshal}/bin/remarshal -f json -t toml > "$tmp"
-    else
-      printf '%s' "$result" > "$tmp"
-    fi
-    ${pkgs.coreutils}/bin/chmod "$mode" "$tmp"
-    ${pkgs.coreutils}/bin/mv -T "$tmp" "$target"
   '';
 
-  agentsOverwrite = pkgs.writeShellScript "agents-overwrite" ''
-    set -euo pipefail
-    format=$1
-    target=$2
-    src=$3
-    hasSecrets=$4
-    tokenMap=''${5:-}
-    ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$target")"
-    if [ "$hasSecrets" = 1 ]; then
-      tmp=$(${pkgs.coreutils}/bin/mktemp "$(${pkgs.coreutils}/bin/dirname "$target")/.agents-overwrite.XXXXXX")
-      if [ "$format" = toml ]; then
-        ${lib.getExe pkgs.yq-go} -p toml -o json "$src" \
-          | ${agentsResolveTokens} "$tokenMap" \
-          | ${pkgs.remarshal}/bin/remarshal -f json -t toml > "$tmp"
+  mkAgentsMerge =
+    format:
+    let
+      isToml = format == "toml";
+      yq = lib.getExe pkgs.yq-go;
+      remarshal = lib.getExe pkgs.remarshal;
+      parseInput =
+        if isToml then
+          ''
+            if ! raw_json=$(${yq} -p toml -o json "$target" 2>/dev/null) \
+              || ! parsed=$(printf '%s' "$raw_json" | ${jq} -sc '
+                if length == 0 or . == [null] then
+                  { doc: {}, validRepr: true }
+                elif length == 1 and (.[0] | type) == "object" then
+                  { doc: .[0], validRepr: true }
+                else
+                  error("top-level value must be an object")
+                end
+              ' 2>/dev/null); then
+              printf 'ERROR: nix-agents: failed to parse toml file: %s\n' "$target" >&2
+              exit 1
+            fi
+            current=$(printf '%s' "$parsed" | ${jq} -c '.doc')
+            valid_repr=1
+          ''
+        else
+          ''
+            if ! parsed=$(${jq} -sc '
+              if length == 0 or . == [null] then
+                { doc: {}, validRepr: false }
+              elif length == 1 and (.[0] | type) == "object" then
+                { doc: .[0], validRepr: true }
+              else
+                error("top-level value must be an object")
+              end
+            ' "$target" 2>/dev/null); then
+              printf 'ERROR: nix-agents: failed to parse json file: %s\n' "$target" >&2
+              exit 1
+            fi
+            current=$(printf '%s' "$parsed" | ${jq} -c '.doc')
+            if [ "$(printf '%s' "$parsed" | ${jq} -r '.validRepr')" = true ]; then
+              valid_repr=1
+            fi
+          '';
+      writeOutput =
+        if isToml then
+          ''
+            printf '%s' "$result" | ${remarshal} -f json -t toml > "$tmp"
+          ''
+        else
+          ''
+            printf '%s\n' "$result" > "$tmp"
+          '';
+    in
+    pkgs.writeShellScript "agents-merge-${format}" ''
+      set -euo pipefail
+      target=$1
+      ops=$2
+      label=$3
+      warnFile=$4
+      hasSecrets=$5
+      tokenMap=''${6:-}
+      tmp=""
+      cleanup() {
+        if [ -n "$tmp" ]; then
+          ${rm} -f "$tmp"
+        fi
+      }
+      trap cleanup EXIT
+
+      ${mkdir} -p "$(${dirname} "$target")"
+      ${modeDetectionSnippet}
+
+      valid_repr=0
+      if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        current='{}'
+      elif [ -L "$target" ] && [ ! -e "$target" ]; then
+        current='{}'
+      elif [ ! -f "$target" ]; then
+        printf 'ERROR: nix-agents: failed to parse %s file: %s\n' ${lib.escapeShellArg format} "$target" >&2
+        exit 1
       else
-        ${agentsResolveTokens} "$tokenMap" < "$src" > "$tmp"
+        ${parseInput}
       fi
-      ${pkgs.coreutils}/bin/chmod 0600 "$tmp"
-      ${pkgs.coreutils}/bin/rm -f "$target"
-      ${pkgs.coreutils}/bin/mv -T "$tmp" "$target"
-    else
-      ${pkgs.coreutils}/bin/rm -f "$target"
-      ${pkgs.coreutils}/bin/install -m 0644 "$src" "$target"
-    fi
-  '';
+
+      out=$(printf '%s' "$current" \
+        | ${jq} --slurpfile ops "$ops" --arg label "$label" --arg target "$target" -f ${./merge.jq})
+      warnings=$(printf '%s' "$out" | ${jq} -r '.warnings[]')
+      if [ -n "$warnings" ]; then
+        printf '%s\n' "$warnings" >> "$warnFile"
+      fi
+      result=$(printf '%s' "$out" | ${jq} '.result')
+      if [ "$hasSecrets" = 1 ]; then
+        result=$(printf '%s' "$result" | ${agentsResolveTokens} "$tokenMap")
+      fi
+
+      if [ "$is_regular" = 1 ] && [ "$valid_repr" = 1 ] && [ "$((8#$existing_mode))" -eq "$((8#$mode))" ]; then
+        cur_norm=$(printf '%s' "$current" | ${jq} -Sc '.')
+        res_norm=$(printf '%s' "$result" | ${jq} -Sc '.')
+        if [ "$cur_norm" = "$res_norm" ]; then
+          exit 0
+        fi
+      fi
+
+      tmp=$(${mktemp} "$(${dirname} "$target")/.agents-merge.XXXXXX")
+      ${writeOutput}
+      ${chmod} "$mode" "$tmp"
+      ${mv} -f -T "$tmp" "$target"
+      tmp=""
+    '';
+
+  agentsMerge = {
+    json = mkAgentsMerge "json";
+    toml = mkAgentsMerge "toml";
+  };
+
+  mkAgentsOverwrite =
+    format:
+    let
+      isToml = format == "toml";
+      yq = lib.getExe pkgs.yq-go;
+      remarshal = lib.getExe pkgs.remarshal;
+      resolveSecretBody =
+        if isToml then
+          ''
+            if ! raw_json=$(${yq} -p toml -o json "$src" 2>/dev/null); then
+              printf 'ERROR: nix-agents: failed to parse toml file: %s\n' "$src" >&2
+              exit 1
+            fi
+            printf '%s' "$raw_json" \
+              | ${agentsResolveTokens} "$tokenMap" \
+              | ${remarshal} -f json -t toml > "$tmp"
+          ''
+        else
+          ''
+            ${agentsResolveTokens} "$tokenMap" < "$src" > "$tmp"
+          '';
+    in
+    pkgs.writeShellScript "agents-overwrite-${format}" ''
+      set -euo pipefail
+      target=$1
+      src=$2
+      hasSecrets=$3
+      tokenMap=''${4:-}
+      tmp=""
+      cleanup() {
+        if [ -n "$tmp" ]; then
+          ${rm} -f "$tmp"
+        fi
+      }
+      trap cleanup EXIT
+
+      ${mkdir} -p "$(${dirname} "$target")"
+      ${modeDetectionSnippet}
+
+      tmp=$(${mktemp} "$(${dirname} "$target")/.agents-overwrite.XXXXXX")
+      if [ "$hasSecrets" = 1 ]; then
+        ${resolveSecretBody}
+      else
+        ${cat} "$src" > "$tmp"
+      fi
+
+      if [ "$is_regular" = 1 ] && [ "$((8#$existing_mode))" -eq "$((8#$mode))" ] && ${cmp} -s "$tmp" "$target"; then
+        exit 0
+      fi
+
+      ${chmod} "$mode" "$tmp"
+      ${mv} -f -T "$tmp" "$target"
+      tmp=""
+    '';
+
+  agentsOverwrite = {
+    json = mkAgentsOverwrite "json";
+    toml = mkAgentsOverwrite "toml";
+  };
 
   tokenSpecsFor =
     typeName: t: fileName:
@@ -244,9 +389,9 @@ let
       );
     in
     if file.strategy == "merge" then
-      ''${agentsMerge} ${lib.escapeShellArg file.format} ${path} ${lib.escapeShellArg "${ops}"} ${lib.escapeShellArg "${typeName} settings"} "$warnFile" ${hasSecrets} ${lib.escapeShellArg tokenMap}''
+      ''${agentsMerge.${file.format}} ${path} ${lib.escapeShellArg "${ops}"} ${lib.escapeShellArg "${typeName} settings"} "$warnFile" ${hasSecrets} ${lib.escapeShellArg tokenMap}''
     else
-      "${agentsOverwrite} ${lib.escapeShellArg file.format} ${path} ${lib.escapeShellArg "${generated typeName t fileName file target}"} ${hasSecrets} ${lib.escapeShellArg tokenMap}";
+      "${agentsOverwrite.${file.format}} ${path} ${lib.escapeShellArg "${generated typeName t fileName file target}"} ${hasSecrets} ${lib.escapeShellArg tokenMap}";
 
   perTarget =
     f:
@@ -426,7 +571,7 @@ in
       home.file = instructionFiles // linkedFiles;
 
       home.activation.agentsDirs = lib.hm.dag.entryAfter [ "writeBoundary" ] (
-        lib.concatMapStringsSep "\n" (dir: "mkdir -p ${homePath dir}") (
+        lib.concatMapStringsSep "\n" (dir: "${mkdir} -p ${homePath dir}") (
           [
             cfg.baseDir
             cfg.common.dir
@@ -450,13 +595,13 @@ in
               in
               ''
                 if [ ! -f ${path} ]; then
-                  mkdir -p "$(dirname ${path})"
-                  touch ${path}
+                  ${mkdir} -p "$(${dirname} ${path})"
+                  ${touch} ${path}
                 fi
               ''
             ) cfg.common.ensureFiles
             + lib.concatMapStringsSep "\n" (
-              d: "mkdir -p ${homePath "${cfg.common.dir}/${d}"}"
+              d: "${mkdir} -p ${homePath "${cfg.common.dir}/${d}"}"
             ) cfg.common.directories
           );
 
@@ -493,8 +638,8 @@ in
           ]
           ''
             warnFile=${homePath cfg.warningsFile}
-            mkdir -p "$(dirname "$warnFile")"
-            rm -f "$warnFile"
+            ${mkdir} -p "$(${dirname} "$warnFile")"
+            ${rm} -f "$warnFile"
             ${lib.concatStringsSep "\n" activeFiles}
           '';
 

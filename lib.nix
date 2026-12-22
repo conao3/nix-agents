@@ -23,21 +23,9 @@ let
   flatten =
     onConflict: settings:
     let
-      go =
+      leaf =
         path: value:
-        if isOp value then
-          [
-            (
-              removeAttrs value [ opTag ]
-              // {
-                inherit path;
-                op = value.${opTag};
-              }
-            )
-          ]
-        else if builtins.isAttrs value then
-          lib.concatLists (lib.mapAttrsToList (name: go (path ++ [ name ])) value)
-        else if onConflict == "overwrite" then
+        if onConflict == "overwrite" then
           [
             {
               inherit path value;
@@ -53,6 +41,25 @@ let
               to = value;
             }
           ];
+      go =
+        path: value:
+        if isOp value then
+          [
+            (
+              removeAttrs value [ opTag ]
+              // {
+                inherit path;
+                op = value.${opTag};
+              }
+            )
+          ]
+        else if builtins.isAttrs value then
+          if value == { } && path != [ ] then
+            leaf path { }
+          else
+            lib.concatLists (lib.mapAttrsToList (name: go (path ++ [ name ])) value)
+        else
+          leaf path value;
     in
     go [ ] settings;
 
