@@ -30,6 +30,11 @@ let
     t: lib.optional (t.homeDir != null) t.homeDir ++ lib.optional t.share.enable t.share.dir;
 
   configScopedNames = t: lib.attrNames (lib.filterAttrs (_: f: f.scope == "config") t.files);
+  instanceScopedNames =
+    t:
+    map (name: builtins.head (lib.splitString "/" name)) (
+      lib.attrNames (lib.filterAttrs (_: f: f.scope == "instances") t.files)
+    );
 
   fileTargets =
     typeName: t: fileName: file:
@@ -610,23 +615,24 @@ in
           [
             "writeBoundary"
             "agentsDirs"
+            "linkGeneration"
           ]
           (
-            lib.concatStrings (
-              lib.mapAttrsToList (
-                typeName: t:
-                let
-                  instructions = lib.optional (cfg.instructions != null) t.instructionsFile;
-                in
-                mkShare {
-                  sharedDir = t.share.dir;
-                  profileDirs = lib.mapAttrsToList (_: inst: inst.dir) (sharedInstancesOf typeName);
-                  inherit (t.share) exclude history keepFirst;
-                  forceLinks = lib.unique (t.share.forceLinks ++ instructions ++ configScopedNames t);
-                  discard = lib.unique (t.share.discard ++ instructions);
-                }
-              ) sharingTypes
-            )
+            lib.concatMapStringsSep "\n" (
+              typeName:
+              let
+                t = sharingTypes.${typeName};
+                instructions = lib.optional (cfg.instructions != null) t.instructionsFile;
+              in
+              mkShare {
+                sharedDir = t.share.dir;
+                profileDirs = lib.mapAttrsToList (_: inst: inst.dir) (sharedInstancesOf typeName);
+                exclude = lib.unique (t.share.exclude ++ instanceScopedNames t);
+                inherit (t.share) history keepFirst;
+                forceLinks = lib.unique (t.share.forceLinks ++ instructions ++ configScopedNames t);
+                discard = lib.unique (t.share.discard ++ instructions);
+              }
+            ) (lib.attrNames sharingTypes)
           );
 
       home.activation.agentsFiles =
