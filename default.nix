@@ -27,7 +27,8 @@ let
   homePath = agentsLib.homePath;
 
   configDirsOf =
-    t: lib.optional (t.homeDir != null) t.homeDir ++ lib.optional t.share.enable t.share.dir;
+    t:
+    lib.unique (lib.optional (t.homeDir != null) t.homeDir ++ lib.optional t.share.enable t.share.dir);
 
   configScopedNames = t: lib.attrNames (lib.filterAttrs (_: f: f.scope == "config") t.files);
   instanceScopedNames =
@@ -497,22 +498,27 @@ let
       let
         t = cfg.types.${inst.type};
       in
-      lib.optional inst.wrapper.enable (mkWrapper {
+      lib.optional (inst.wrapper.enable && t.executable != null) (mkWrapper {
         inherit name;
         inherit (t) executable envVar;
         inherit (inst) dir env extraArgs;
         inherit (inst.wrapper) makeWrapperArgs;
       })
-      ++ lib.mapAttrsToList (
-        exeName: w:
-        mkWrapper {
-          name = exeName;
-          executable = if w.executable != null then w.executable else t.executable;
-          inherit (t) envVar;
-          inherit (inst) dir env extraArgs;
-          inherit (w) makeWrapperArgs;
-        }
-      ) inst.extraWrappers
+      ++ lib.concatLists (
+        lib.mapAttrsToList (
+          exeName: w:
+          let
+            exe = if w.executable != null then w.executable else t.executable;
+          in
+          lib.optional (exe != null) (mkWrapper {
+            name = exeName;
+            executable = exe;
+            inherit (t) envVar;
+            inherit (inst) dir env extraArgs;
+            inherit (w) makeWrapperArgs;
+          })
+        ) inst.extraWrappers
+      )
     ) knownInstances
   );
 
@@ -522,6 +528,10 @@ let
       cfg
       sharingTypes
       knownInstances
+      standaloneInstances
+      configDirsOf
+      instancesOf
+      hasTokenFileFor
       ;
   };
 in
@@ -535,43 +545,7 @@ in
       };
     }
     (lib.mkIf cfg.enable {
-      assertions =
-        validationAssertions
-        ++ lib.mapAttrsToList (name: inst: {
-          assertion = !(cfg.types.${inst.type}.share.enable && inst.share) || inst.instructions == null;
-          message = "programs.agents.instances.${name}: instructions of a shared instance come from programs.agents.instructions";
-        }) knownInstances
-        ++ lib.mapAttrsToList (name: srv: {
-          assertion = (srv.url == null) != (srv.command == null);
-          message = "programs.agents.mcpServers.${name}: set exactly one of url and command";
-        }) cfg.mcpServers
-        ++ lib.concatLists (
-          lib.mapAttrsToList (
-            name: srv:
-            map (typeName: {
-              assertion = cfg.types ? ${typeName} && cfg.types.${typeName}.mcp != null;
-              message = "programs.agents.mcpServers.${name}.enableFor: type '${typeName}' has no mcp output";
-            }) srv.enableFor
-          ) cfg.mcpServers
-        )
-        ++ lib.concatLists (
-          lib.mapAttrsToList (
-            typeName: t:
-            lib.mapAttrsToList (fileName: file: {
-              assertion = !(file.strategy == "link" && hasTokenFileFor typeName t fileName);
-              message = "programs.agents.types.${typeName}.files.${fileName}: bearerTokenFile cannot be resolved with strategy = \"link\"; use \"merge\" or \"overwrite\"";
-            }) t.files
-          ) cfg.types
-        )
-        ++ lib.concatLists (
-          lib.mapAttrsToList (
-            typeName: t:
-            lib.mapAttrsToList (fileName: file: {
-              assertion = file.source == null || file.strategy != "merge";
-              message = "programs.agents.types.${typeName}.files.${fileName}: source cannot be merged";
-            }) t.files
-          ) cfg.types
-        );
+      assertions = validationAssertions;
 
       home.packages =
         wrapperPackages

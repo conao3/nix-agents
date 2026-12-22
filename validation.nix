@@ -3,12 +3,65 @@
   cfg,
   sharingTypes,
   knownInstances,
+  standaloneInstances,
+  configDirsOf,
+  instancesOf,
+  hasTokenFileFor,
 }:
 let
   validName = name: builtins.match "[A-Za-z0-9_][A-Za-z0-9_.+-]*" name != null;
   validEnvName = name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null;
   validHomePath =
     path: lib.all (part: part != "" && part != "." && part != "..") (lib.splitString "/" path);
+
+  overridesEnvVar =
+    envVar:
+    let
+      go =
+        args:
+        if args == [ ] then
+          false
+        else
+          let
+            flag = builtins.head args;
+            rest = builtins.tail args;
+          in
+          if
+            builtins.elem flag [
+              "--set"
+              "--set-default"
+            ]
+          then
+            (rest != [ ] && builtins.head rest == envVar) || go (lib.drop 2 rest)
+          else if flag == "--unset" then
+            (rest != [ ] && builtins.head rest == envVar) || go (lib.drop 1 rest)
+          else if
+            builtins.elem flag [
+              "--argv0"
+              "--chdir"
+              "--run"
+              "--add-flags"
+              "--append-flags"
+              "--add-flag"
+              "--append-flag"
+            ]
+          then
+            go (lib.drop 1 rest)
+          else if
+            builtins.elem flag [
+              "--prefix"
+              "--suffix"
+              "--prefix-each"
+              "--suffix-each"
+              "--prefix-contents"
+              "--suffix-contents"
+            ]
+          then
+            go (lib.drop 3 rest)
+          else
+            go rest;
+    in
+    go;
 
   entry = name: value: { inherit name value; };
   pathEntries = option: lib.imap0 (i: entry "${option}[${toString i}]");
@@ -17,7 +70,12 @@ let
     (entry "common.dir" cfg.common.dir)
   ]
   ++ lib.mapAttrsToList (name: inst: entry "instances.${name}.dir" inst.dir) cfg.instances
-  ++ lib.mapAttrsToList (name: t: entry "types.${name}.share.dir" t.share.dir) sharingTypes;
+  ++ lib.mapAttrsToList (name: t: entry "types.${name}.share.dir" t.share.dir) sharingTypes
+  ++ lib.concatLists (
+    lib.mapAttrsToList (
+      name: t: lib.optional (t.homeDir != null) (entry "types.${name}.homeDir" t.homeDir)
+    ) cfg.types
+  );
 
   homePaths =
     managedDirs
@@ -31,8 +89,7 @@ let
     ++ lib.concatLists (
       lib.mapAttrsToList (
         name: t:
-        lib.optional (t.homeDir != null) (entry "types.${name}.homeDir" t.homeDir)
-        ++ [ (entry "types.${name}.instructionsFile" t.instructionsFile) ]
+        [ (entry "types.${name}.instructionsFile" t.instructionsFile) ]
         ++ lib.optionals t.share.enable (
           pathEntries "types.${name}.share.forceLinks" t.share.forceLinks
           ++ [ (entry "types.${name}.share.history.file" t.share.history.file) ]
@@ -60,6 +117,56 @@ let
     ++ lib.mapAttrsToList (name: _: entry name "aliases.${name}") cfg.aliases
   );
 
+  allTargets =
+    lib.optionals (cfg.instructions != null) (
+      [
+        {
+          target = "${cfg.common.dir}/${cfg.common.instructionsFile}";
+          source = "instructions (common)";
+        }
+      ]
+      ++ lib.mapAttrsToList (typeName: t: {
+        target = "${t.share.dir}/${t.instructionsFile}";
+        source = "types.${typeName}.instructionsFile (shared)";
+      }) sharingTypes
+    )
+    ++
+      lib.mapAttrsToList
+        (instName: inst: {
+          target = "${inst.dir}/${cfg.types.${inst.type}.instructionsFile}";
+          source = "instances.${instName}.instructions";
+        })
+        (
+          lib.filterAttrs (_: inst: inst.instructions != null || cfg.instructions != null) standaloneInstances
+        )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        typeName: t:
+        lib.concatLists (
+          lib.mapAttrsToList (
+            fileName: file:
+            let
+              dirs =
+                if file.scope == "config" then
+                  configDirsOf t
+                else
+                  lib.mapAttrsToList (_: inst: inst.dir) (instancesOf typeName);
+            in
+            map (dir: {
+              target = "${dir}/${fileName}";
+              source = "types.${typeName}.files.${fileName} (${dir})";
+            }) dirs
+            ++ lib.imap0 (i: target: {
+              inherit target;
+              source = "types.${typeName}.files.${fileName}.extraTargets[${toString i}]";
+            }) file.extraTargets
+          ) t.files
+        )
+      ) cfg.types
+    );
+
+  targetsByPath = lib.groupBy (e: e.target) allTargets;
+
   directoryAssertions =
     dirs:
     if dirs == [ ] then
@@ -79,7 +186,7 @@ let
         assertion = false;
         message = "programs.agents.${dir.name} overlaps with ${
           lib.concatMapStringsSep ", " (other: other.name) conflicts
-        }; each instance, common directory, and enabled shared directory must be separate";
+        }; each instance, common directory, homeDir, and enabled shared directory must be separate";
       }
       ++ directoryAssertions rest;
 in
@@ -88,6 +195,12 @@ map (path: {
   message = "programs.agents.${path.name}: use a non-empty relative path without empty, '.' or '..' components";
 }) homePaths
 ++ directoryAssertions managedDirs
+++ lib.mapAttrsToList (target: entries: {
+  assertion = builtins.length entries == 1;
+  message = "programs.agents: duplicate target path '${target}' in ${
+    lib.concatMapStringsSep ", " (e: e.source) entries
+  }";
+}) targetsByPath
 ++ lib.concatLists (
   lib.mapAttrsToList (name: entries: [
     {
@@ -102,6 +215,55 @@ map (path: {
     }
   ]) wrappersByName
 )
+++ lib.mapAttrsToList (name: target: {
+  assertion = name != target;
+  message = "programs.agents.aliases.${name}: alias cannot target itself";
+}) cfg.aliases
+++ lib.mapAttrsToList (name: _: {
+  assertion = validName name;
+  message = "programs.agents.zshFunctions.${name}: invalid function name";
+}) cfg.zshFunctions
+++ lib.concatLists (
+  lib.mapAttrsToList (
+    name: t:
+    [
+      {
+        assertion = validName name;
+        message = "programs.agents.types.${name}: invalid type name";
+      }
+      {
+        assertion = t.executable != null;
+        message = "programs.agents.types.${name}.executable: must be set when package is null";
+      }
+    ]
+    ++ lib.optionals (t.mcp != null) (
+      map (file: {
+        assertion = t.files ? ${file};
+        message = "programs.agents.types.${name}.mcp.files: '${file}' is not declared in the type's files";
+      }) t.mcp.files
+    )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (fileName: file: [
+        {
+          assertion = !(file.strategy == "link" && hasTokenFileFor name t fileName);
+          message = "programs.agents.types.${name}.files.${fileName}: bearerTokenFile cannot be resolved with strategy = \"link\"; use \"merge\" or \"overwrite\"";
+        }
+        {
+          assertion = file.source == null || file.strategy != "merge";
+          message = "programs.agents.types.${name}.files.${fileName}: source cannot be merged";
+        }
+        {
+          assertion = file.source == null || (!lib.isFunction file.settings && file.settings == { });
+          message = "programs.agents.types.${name}.files.${fileName}: source cannot be combined with settings";
+        }
+        {
+          assertion = file.source == null || !(t.mcp != null && builtins.elem fileName t.mcp.files);
+          message = "programs.agents.types.${name}.files.${fileName}: source cannot be used for a file listed in mcp.files";
+        }
+      ]) t.files
+    )
+  ) cfg.types
+)
 ++ lib.concatLists (
   lib.mapAttrsToList (name: inst: [
     {
@@ -115,25 +277,74 @@ map (path: {
   ]) cfg.instances
 )
 ++ lib.concatLists (
-  lib.mapAttrsToList (name: inst: [
-    {
-      assertion = lib.all validEnvName (lib.attrNames inst.env);
-      message = "programs.agents.instances.${name}.env: keys must be valid shell environment variable names";
-    }
-    {
-      assertion = !(inst.env ? ${cfg.types.${inst.type}.envVar});
-      message = "programs.agents.instances.${name}.env: do not override the type's configuration-directory variable";
-    }
-  ]) knownInstances
+  lib.mapAttrsToList (
+    name: inst:
+    let
+      t = cfg.types.${inst.type};
+    in
+    [
+      {
+        assertion = lib.all validEnvName (lib.attrNames inst.env);
+        message = "programs.agents.instances.${name}.env: keys must be valid shell environment variable names";
+      }
+      {
+        assertion = !(inst.env ? ${t.envVar});
+        message = "programs.agents.instances.${name}.env: do not override the type's configuration-directory variable";
+      }
+      {
+        assertion = !(t.share.enable && inst.share) || inst.instructions == null;
+        message = "programs.agents.instances.${name}: instructions of a shared instance come from programs.agents.instructions";
+      }
+      {
+        assertion = !(overridesEnvVar t.envVar inst.wrapper.makeWrapperArgs);
+        message = "programs.agents.instances.${name}.wrapper.makeWrapperArgs: do not override the type's configuration-directory variable '${t.envVar}'";
+      }
+    ]
+    ++ lib.mapAttrsToList (exe: w: {
+      assertion = !(overridesEnvVar t.envVar w.makeWrapperArgs);
+      message = "programs.agents.instances.${name}.extraWrappers.${exe}.makeWrapperArgs: do not override the type's configuration-directory variable '${t.envVar}'";
+    }) inst.extraWrappers
+  ) knownInstances
 )
 ++ lib.concatLists (
   lib.mapAttrsToList (
-    name: t:
-    lib.optionals (t.mcp != null) (
-      map (file: {
-        assertion = t.files ? ${file};
-        message = "programs.agents.types.${name}.mcp.files: '${file}' is not declared in the type's files";
-      }) t.mcp.files
-    )
-  ) cfg.types
+    name: srv:
+    [
+      {
+        assertion = (srv.url == null) != (srv.command == null);
+        message = "programs.agents.mcpServers.${name}: set exactly one of url and command";
+      }
+      {
+        assertion = !(srv.bearerTokenEnvVar != null && srv.bearerTokenFile != null);
+        message = "programs.agents.mcpServers.${name}: set at most one of bearerTokenEnvVar and bearerTokenFile";
+      }
+      {
+        assertion =
+          srv.command == null
+          || (
+            srv.headers == { }
+            && srv.bearerTokenEnvVar == null
+            && srv.bearerTokenFile == null
+            && srv.service == null
+          );
+        message = "programs.agents.mcpServers.${name}: headers, bearerTokenEnvVar, bearerTokenFile, and service require url (HTTP server), not command";
+      }
+      {
+        assertion = srv.url == null || (srv.args == [ ] && srv.env == { });
+        message = "programs.agents.mcpServers.${name}: args and env require command (stdio server), not url";
+      }
+      {
+        assertion = lib.all validEnvName (lib.attrNames srv.env);
+        message = "programs.agents.mcpServers.${name}.env: keys must be valid shell environment variable names";
+      }
+      {
+        assertion = srv.service == null || validName name;
+        message = "programs.agents.mcpServers.${name}: server name must be a valid systemd unit identifier when service is set";
+      }
+    ]
+    ++ map (typeName: {
+      assertion = cfg.types ? ${typeName} && cfg.types.${typeName}.mcp != null;
+      message = "programs.agents.mcpServers.${name}.enableFor: type '${typeName}' has no mcp output";
+    }) srv.enableFor
+  ) cfg.mcpServers
 )

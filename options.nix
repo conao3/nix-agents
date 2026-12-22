@@ -99,12 +99,8 @@ let
           description = "Package installed into `home.packages`.";
         };
         executable = mkOption {
-          type = types.nonEmptyStr;
-          default =
-            if config.package != null then
-              lib.getExe config.package
-            else
-              throw "programs.agents.types.${name}.executable must be set when package is null";
+          type = types.nullOr types.nonEmptyStr;
+          default = if config.package != null then lib.getExe config.package else null;
           defaultText = lib.literalExpression "lib.getExe package";
           description = "Program the instance wrappers exec. May point at a wrapper script.";
         };
@@ -192,7 +188,7 @@ let
                   description = "Shape of each rendered server entry.";
                 };
                 key = mkOption {
-                  type = types.str;
+                  type = types.nonEmptyStr;
                   description = "Top-level key holding the servers.";
                 };
                 files = mkOption {
@@ -335,13 +331,13 @@ let
         description = "HTTP headers sent to {option}`url`.";
       };
       bearerTokenEnvVar = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr (types.strMatching "[A-Za-z_][A-Za-z0-9_]*");
         default = null;
         example = "DEVIN_API_KEY";
         description = "Environment variable holding the bearer token.";
       };
       bearerTokenFile = mkOption {
-        type = types.nullOr types.str;
+        type = types.nullOr types.nonEmptyStr;
         default = null;
         example = "~/.config/flovia/key";
         description = ''
@@ -435,7 +431,7 @@ in
       description = "Configuration directories, each with its own wrapper. The attribute name is the executable name.";
     };
     aliases = mkOption {
-      type = types.attrsOf types.str;
+      type = types.attrsOf types.nonEmptyStr;
       default = { };
       example = {
         pi = "pi.personal";
