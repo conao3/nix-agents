@@ -21,7 +21,7 @@
 
 # agents
 
-`nix-agents` is a [home-manager](https://github.com/nix-community/home-manager) module, `programs.agents`, that runs command-line coding agents (Claude Code, Codex, pi, cursor-agent) as several independent **instances** on 1 machine. You declare the instances, the MCP servers and the settings in Nix, and each instance gets its own executable and configuration directory:
+`nix-agents` is a [home-manager](https://github.com/nix-community/home-manager) module, `programs.agents`, that runs command-line coding agents (Claude Code, Codex, OpenCode, Devin, Antigravity, pi, cursor-agent) as several independent **instances** on 1 machine. You declare the instances, the MCP servers and the settings in Nix, and each instance gets its own executable and configuration directory:
 
 ```console
 $ claude.personal   # runs claude with CLAUDE_CONFIG_DIR=~/.agents/.claude.personal
@@ -44,12 +44,15 @@ The upstream home-manager modules `programs.claude-code`, `programs.codex` and `
 |---|---|---|---|---|---|
 | Claude Code | `claude-code` (unfree) | `CLAUDE_CONFIG_DIR` | `.claude` | `CLAUDE.md` | `claude`: `settings.json`, `.claude.json` (key `mcpServers`) |
 | Codex | `codex` | `CODEX_HOME` | `.codex` | `AGENTS.md` | `codex`: `config.toml` (key `mcp_servers`) |
+| OpenCode | `opencode` | `OPENCODE_CONFIG_DIR` | `.config/opencode` | `AGENTS.md` | `opencode`: `opencode.json` (key `mcp`) |
+| Devin | (external; set `executable`) | `DEVIN_HOME` | `.config/devin` | `AGENTS.md` | `devin`: `mcp_config.json` (key `mcpServers`) |
+| Antigravity | (external; set `executable`) | `GEMINI_HOME` | `.gemini` | `AGENTS.md` | `agy`: `config/mcp_config.json` (key `mcpServers`) |
 | pi | `pi-coding-agent` | `PI_CODING_AGENT_DIR` | | `AGENTS.md` | |
 | cursor-agent | `cursor-cli` (unfree) | `CURSOR_HOME` | | `AGENTS.md` | `cursor`: `mcp.json` (key `mcpServers`) |
 
 The module doesn't hard-code these agents. Each one is an entry in `programs.agents.types` with an executable and the variable that selects its configuration directory, and the table lists the values the examples below use. You can add any agent that reads its configuration directory from an environment variable the same way; MCP rendering covers `claude`, `codex`, `cursor`, `opencode`, `devin`, and `agy`.
 
-This configuration declares all 4:
+This configuration declares 4 agents packaged in nixpkgs (OpenCode works the same way with `pkgs.opencode`, and agents installed outside Nix set `executable` instead of `package`):
 
 ```nix
 { pkgs, ... }:
@@ -319,7 +322,7 @@ The instances share nothing and the module manages no file until you set `share`
 - **`config.toml`** in `~/.codex` and `~/.agents/.codex` gets `approval_policy`, `sandbox_mode` and `mcp_servers` on each activation (`onConflict = "overwrite"`); trusted projects and other keys stay.
 - **MCP servers:**
   - `issues` reaches both agents. Claude Code gets `headers.Authorization = "Bearer ${ISSUES_API_KEY}"`, which it expands from its environment. Codex gets `bearer_token_env_var = "ISSUES_API_KEY"`.
-  - `search` reaches Claude Code only. It gets `headersHelper`, a shell command that reads `~/.config/search-mcp/key` each time the server connects. The Codex format has no equivalent, so the server needs `enableFor = [ "claude" ]`; listing `codex` stops the evaluation with an error.
+  - `search` reaches Claude Code only because `enableFor = [ "claude" ]` restricts it to that type. Claude Code gets `headersHelper`, a shell command that reads `~/.config/search-mcp/key` each time the server connects. When `enableFor` includes `codex` or another format, activation resolves `bearerTokenFile` into the target configuration with mode `0600` (evaluation fails only if a target file receiving `bearerTokenFile` uses `strategy = "link"`).
 
 Create the key file yourself (for example `install -m 600 /dev/stdin ~/.config/search-mcp/key`) and export `ISSUES_API_KEY` in the environment the agents start from.
 
@@ -479,9 +482,14 @@ Order your own steps with `lib.hm.dag.entryAfter [ "agentsDirs" ]` (or any of th
 
 ### Evaluation errors
 
-The configuration rejects unknown instance types, colliding names across enabled main wrappers, extra wrappers, and aliases, and missing declared MCP output files. Executable names start with a letter, digit, or underscore; the remaining characters can also include dots, hyphens, and plus signs. Dots in instance names separate non-empty components. Home-relative paths cannot be empty, absolute, or contain empty, `.` or `..` components. Instance directories, enabled shared directories, and the common directory cannot overlap.
+All evaluation-time checks live in `validation.nix`:
 
-A shared instance cannot set its own `instructions`. An MCP server must set exactly one of `url` or `command`, and each type listed in `enableFor` must define `mcp`. A `merge` file cannot set `source`.
+- Identifiers for types, executables, `zshFunctions`, and `mcpServers` entries with `service` set start with a letter, digit, or underscore and continue with letters, digits, underscores, dots, hyphens, or plus signs. Dots in instance names separate non-empty components.
+- Enabled main wrappers, extra wrappers, and aliases cannot share an executable name, and an alias cannot target itself. Each type requires `executable` when `package` is `null`.
+- Home-relative paths cannot be empty, absolute, or contain empty, `.` or `..` components. Instance directories, `types.<t>.homeDir`, enabled shared directories, and `common.dir` cannot overlap, and all output target paths across instructions and managed files (including `extraTargets`) must be unique.
+- `instances.<name>.env`, `mcpServers.<name>.env`, and `bearerTokenEnvVar` require valid shell variable names. Neither `env` nor `makeWrapperArgs` (`--set`, `--set-default`, `--unset`) can override the type's `envVar`.
+- A shared instance cannot set its own `instructions`. Managed files with `source` set cannot use `strategy = "merge"`, define non-empty `settings`, or appear in `mcp.files`.
+- An MCP server sets either `url` (HTTP) or `command` (stdio), not both. HTTP options (`headers`, `bearerTokenEnvVar`, `bearerTokenFile`, `service`) require `url`, stdio options (`args`, `env`) require `command`, `bearerTokenEnvVar` and `bearerTokenFile` cannot be combined, `bearerTokenFile` cannot target a `strategy = "link"` file, and every type in `enableFor` must declare `mcp` with files present in `types.<t>.files`.
 
 ## Options
 
@@ -530,7 +538,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `scope` | `"config"` or `"instances"` | `"config"` | Target directories. |
-| `extraTargets` | list of strings | `[ ]` | Additional targets. |
+| `extraTargets` | list of strings | `[ ]` | Additional targets relative to the home directory. |
 | `format` | `"json"` or `"toml"` | by file name | Serialization. |
 | `strategy` | `"merge"`, `"overwrite"` or `"link"` | `"merge"` | How the file reaches its targets. |
 | `source` | null or path | `null` | Copy or link this file instead of generating it; not allowed with `merge`. |
@@ -564,7 +572,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `bearerTokenEnvVar` | null or string | `null` | Name of the variable holding the bearer token. |
 | `bearerTokenFile` | null or string | `null` | Path of the file holding the bearer token (`~` allowed); `headersHelper` for `claude`, resolved at activation with mode `0600` for other formats. |
 | `enableFor` | list of strings | every type with `mcp` | Types that receive the server. |
-| `service` | null or `{ description; execStart; }` | `null` | Run the server as the systemd user service `<name>-mcp` (Linux). |
+| `service` | null or `{ description; execStart; }` | `null` | Run the server as the systemd user service `<name>-mcp` with `Restart = "on-failure"` and `RestartSec = "2s"` (Linux). |
 
 ## Limitations
 

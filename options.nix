@@ -131,7 +131,7 @@ let
           exclude = mkOption {
             type = types.listOf types.str;
             default = [ ];
-            description = "Entries that stay per instance.";
+            description = "Entries (shell patterns) that stay per instance.";
           };
           forceLinks = mkOption {
             type = types.listOf types.str;
@@ -215,7 +215,7 @@ let
     default = [ ];
     example = [
       "--add-flags"
-      "-p fugu"
+      "-p fast"
     ];
     description = "Extra `makeWrapper` arguments. `--add-flags` text is expanded by the shell at run time.";
   };
@@ -339,7 +339,7 @@ let
       bearerTokenFile = mkOption {
         type = types.nullOr types.nonEmptyStr;
         default = null;
-        example = "~/.config/flovia/key";
+        example = "~/.config/search-mcp/key";
         description = ''
           File holding the bearer token. The value stored in the Nix store is
           only this path, never the token. For the `claude` format, a generated
