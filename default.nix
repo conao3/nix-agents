@@ -142,15 +142,19 @@ let
         json=$(printf '%s' "$json" | ${jq} --arg m "$marker" "$stripFilter")
         continue
       fi
-      if ! ${jq} -ne --rawfile t "$resolved_path" '($t | gsub("[ \t\r\n]"; "")) | length > 0' >/dev/null 2>&1; then
+      if ! next_json=$(printf '%s' "$json" | ${jq} --arg m "$marker" --rawfile t "$resolved_path" '
+        ($t | gsub("[ \t\r\n]"; "")) as $tok
+        | if ($tok | length) == 0 then
+            error("empty token")
+          else
+            walk(if type == "string" then (split($m) | join($tok)) else . end)
+          end
+      ' 2>/dev/null); then
         printf 'WARN: nix-agents: bearerTokenFile %s is empty; omitting unresolved credential\n' "$resolved_path" >&2
         json=$(printf '%s' "$json" | ${jq} --arg m "$marker" "$stripFilter")
         continue
       fi
-      json=$(printf '%s' "$json" | ${jq} --arg m "$marker" --rawfile t "$resolved_path" '
-        ($t | gsub("[ \t\r\n]"; "")) as $tok
-        | walk(if type == "string" then (split($m) | join($tok)) else . end)
-      ')
+      json=$next_json
     done
     printf '%s' "$json"
   '';

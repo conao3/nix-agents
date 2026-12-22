@@ -228,7 +228,7 @@ map (path: {
     name: t:
     [
       {
-        assertion = validName name;
+        assertion = validName name && t.envVar != "";
         message = "programs.agents.types.${name}: invalid type name";
       }
       {
@@ -237,7 +237,13 @@ map (path: {
       }
     ]
     ++ lib.optionals (t.mcp != null) (
-      map (file: {
+      [
+        {
+          assertion = t.mcp.key != "";
+          message = "programs.agents.types.${name}.mcp.key: must not be empty";
+        }
+      ]
+      ++ map (file: {
         assertion = t.files ? ${file};
         message = "programs.agents.types.${name}.mcp.files: '${file}' is not declared in the type's files";
       }) t.mcp.files
@@ -315,7 +321,10 @@ map (path: {
         message = "programs.agents.mcpServers.${name}: set exactly one of url and command";
       }
       {
-        assertion = !(srv.bearerTokenEnvVar != null && srv.bearerTokenFile != null);
+        assertion =
+          !(srv.bearerTokenEnvVar != null && srv.bearerTokenFile != null)
+          && (srv.bearerTokenEnvVar == null || validEnvName srv.bearerTokenEnvVar)
+          && (srv.bearerTokenFile == null || srv.bearerTokenFile != "");
         message = "programs.agents.mcpServers.${name}: set at most one of bearerTokenEnvVar and bearerTokenFile";
       }
       {

@@ -71,6 +71,8 @@
               inherit pkgs home;
               homeManager = inputs.home-manager;
               module = inputs.self.homeManagerModules.default;
+              homeManagerModules = inputs.self.homeManagerModules;
+              readmePath = ./README.md;
             })
             // {
               eval-minimal = evalExample "minimal" ./examples/minimal.nix;

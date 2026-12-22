@@ -9,7 +9,10 @@
   programs.agents = {
     enable = true;
     instructions = pkgs.writeText "AGENTS.md" "Shared instructions for every agent.\n";
+    warningsFile = ".agents/warnings.log";
     common = {
+      dir = ".agents/common";
+      instructionsFile = "SHARED_AGENTS.md";
       ensureFiles = [ "MEMORY.md" ];
       directories = [ "notes" ];
     };
@@ -54,6 +57,10 @@
           ".claude.json" = {
             scope = "instances";
             extraTargets = [ ".claude.json" ];
+          };
+          "policy.json" = {
+            strategy = "link";
+            source = pkgs.writeText "claude-policy.json" "{\"managed\":true}\n";
           };
         };
       };
@@ -101,7 +108,11 @@
           key = "mcp";
           files = [ "opencode.json" ];
         };
-        files."opencode.json" = { };
+        files."opencode.json".settings =
+          { dir }:
+          {
+            data.directory = dir;
+          };
       };
       devin = {
         executable = "${pkgs.hello}/bin/hello";
@@ -138,9 +149,19 @@
         ];
       };
       "claude.work" = { };
-      "claude.worker" = {
+      "claude-worker" = {
+        type = "claude";
+        dir = ".agents/.claude-worker";
         share = false;
+        wrapper.enable = false;
         instructions = pkgs.writeText "AGENTS-worker.md" "Instructions for unattended runs.\n";
+        extraWrappers."claude.worker-run" = {
+          executable = "${pkgs.hello}/bin/hello";
+          makeWrapperArgs = [
+            "--add-flags"
+            "--unattended"
+          ];
+        };
       };
       "codex.personal".extraWrappers."codex.alt".makeWrapperArgs = [
         "--add-flags"
@@ -155,7 +176,16 @@
     aliases.cursor-agent = "cursor-agent.personal";
 
     mcpServers = {
-      docs.url = "https://example.com/mcp";
+      docs = {
+        url = "https://example.com/mcp";
+        headers."X-Client" = "nix-agents";
+        enableFor = [
+          "claude"
+          "cursor-agent"
+          "devin"
+          "agy"
+        ];
+      };
       tracker = {
         url = "https://tracker.example.com/mcp";
         bearerTokenEnvVar = "TRACKER_API_KEY";
@@ -163,6 +193,16 @@
       vault = {
         url = "https://vault.example.com/mcp";
         bearerTokenFile = "~/.config/vault/key";
+      };
+      filesystem = {
+        command = "${pkgs.hello}/bin/hello";
+        args = [ "--stdio" ];
+        env.LOG_LEVEL = "info";
+        enableFor = [
+          "claude"
+          "codex"
+          "opencode"
+        ];
       };
       local = {
         url = "http://127.0.0.1:3733/mcp";

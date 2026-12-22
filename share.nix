@@ -191,6 +191,7 @@ let
               fi
             elif agentsMatchesName "$e" "''${discardNames[@]}"; then
               rm -f -- "$path"
+              continue
             elif [ ! -e "$target" ] && [ ! -L "$target" ]; then
               mv -- "$path" "$target"
             elif [ "$path" -nt "$target" ]; then
@@ -202,6 +203,11 @@ let
           fi
           ln -sfnT -- "$target" "$path"
         done
+      done
+
+      for profileRel in "''${profileRels[@]}"; do
+        p="$HOME/$profileRel"
+        [ -d "$p" ] || continue
 
         for req in "''${forceLinks[@]}"; do
           reqTop="''${req%%/*}"
