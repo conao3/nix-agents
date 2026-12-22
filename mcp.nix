@@ -1,6 +1,13 @@
-{ lib }:
+{ lib, pkgs }:
 let
-  shellWord = s: if builtins.match "[A-Za-z0-9_./~-]+" s != null then s else lib.escapeShellArg s;
+  shellPath =
+    path:
+    if path == "~" then
+      ''"''${HOME:?HOME must be set}"''
+    else if lib.hasPrefix "~/" path then
+      ''"''${HOME:?HOME must be set}"/${lib.escapeShellArg (lib.removePrefix "~/" path)}''
+    else
+      lib.escapeShellArg path;
 
   tokenFilePlaceholder = path: "__NIX_AGENTS_BEARER_TOKEN_FILE__:${path}__";
 
@@ -39,7 +46,13 @@ let
         }
         // lib.optionalAttrs (headers != { }) { inherit headers; }
         // lib.optionalAttrs (srv.bearerTokenFile != null) {
-          headersHelper = "printf '{\"Authorization\":\"Bearer %s\"}' \"$(tr -d ' \\t\\r\\n' < ${shellWord srv.bearerTokenFile})\"";
+          headersHelper =
+            let
+              fileExpr = shellPath srv.bearerTokenFile;
+              tr = lib.getExe' pkgs.coreutils "tr";
+              jq = lib.getExe pkgs.jq;
+            in
+            "file=${fileExpr} && [ -r \"$file\" ] && [ ! -d \"$file\" ] && token=$(${tr} -d ' \\t\\r\\n' < \"$file\") && [ -n \"$token\" ] && ${jq} -nc --arg t \"$token\" '{Authorization: (\"Bearer \" + $t)}'";
         }
       else
         { type = "stdio"; } // stdio srv;
@@ -126,6 +139,7 @@ let
   };
 in
 {
+  inherit tokenFilePlaceholder;
   render =
     { format, typeName }:
     servers:
