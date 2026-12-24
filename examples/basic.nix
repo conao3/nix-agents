@@ -32,6 +32,7 @@
             ".credentials.json"
           ];
           discard = [ "settings.json" ];
+          backupKeep = 5;
         };
         mcp = {
           format = "claude";
@@ -40,6 +41,7 @@
             "settings.json"
             ".claude.json"
           ];
+          exclusive = false;
         };
         files = {
           "settings.json".settings = {
@@ -49,6 +51,10 @@
               to = "";
             };
             defaultMode = agentsLib.delete;
+            permissions = {
+              allow = agentsLib.union [ "Bash(git status)" ];
+              deny = agentsLib.without [ "WebSearch" ];
+            };
             statusLine = agentsLib.force {
               type = "command";
               command = "echo status";
@@ -209,6 +215,7 @@
         service = {
           description = "Local MCP server shared by every agent";
           execStart = "${pkgs.hello}/bin/hello";
+          environment.LOG_LEVEL = "info";
         };
       };
     };

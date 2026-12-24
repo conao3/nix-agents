@@ -6,12 +6,13 @@
 
 - Commit messages, comments and documentation are in English.
 - Options are documented in `options.nix` and summarized in `README.md`; change both together.
+- Activation code changes nothing when `DRY_RUN` is set and prints what it would do; the `dry-run` check compares snapshots.
 - JSON handed to activation scripts is generated with `builtins.toJSON` into store files, never interpolated into shell strings.
 - Behaviour that only one agent needs belongs in the consumer's configuration through `executable`, `makeWrapperArgs`, `extraWrappers`, `settings` functions or its own `home.activation` entries.
 
 ## Verification
 
-Run `make check` inside `nix develop`. It runs `nix flake check`, which evaluates `examples/minimal.nix`, `practical.nix`, `supported-agents.nix` and `extras.nix` with a minimal home-manager configuration, builds the activation package of `examples/basic.nix`, runs the `tests/` check suites (`validation`, `mcp-render`, `merge-and-formats`, `mcp-and-tokens`, `share-reconcile`, `wrappers-and-activation`, and `pbt`), checks that `README.md` contains each evaluated example verbatim, and checks formatting.
+Run `make check` inside `nix develop`. It runs `nix flake check`, which evaluates `examples/minimal.nix`, `practical.nix`, `supported-agents.nix` and `extras.nix` with a minimal home-manager configuration, builds the activation package of `examples/basic.nix`, runs the `tests/` check suites (`validation`, `mcp-render`, `merge-and-formats`, `mcp-and-tokens`, `share-reconcile`, `unshare-and-backups`, `dry-run`, `wrappers-and-activation`, and `pbt`), checks that `README.md` contains each evaluated example verbatim, and checks formatting.
 
 - When adding or changing an assertion in `validation.nix`, add a matching failure case with an `expected` error message substring to `cases` in `tests/default.nix`.
 - When an example changes, paste the new file into the matching code block of `README.md`; the `readme-examples` check fails until they match.

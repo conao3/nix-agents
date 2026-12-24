@@ -7,6 +7,7 @@
     agents = module;
     default = module;
   },
+  homeModules ? homeManagerModules,
   readmePath ? ../README.md,
 }:
 let
@@ -48,8 +49,9 @@ let
 
   hmExtendedLib = import "${homeManager}/modules/lib/stdlib-extended.nix" lib;
   hmBaseModules =
+    hmPkgs:
     (import "${homeManager}/modules/modules.nix" {
-      inherit pkgs;
+      pkgs = hmPkgs;
       check = true;
       minimal = true;
       lib = hmExtendedLib;
@@ -83,8 +85,10 @@ let
       // config;
     };
 
-  mkHomeUnchecked =
-    config:
+  mkHomeUnchecked = mkHomeUncheckedWithPkgs pkgs;
+
+  mkHomeUncheckedWithPkgs =
+    hmPkgs: config:
     hmExtendedLib.evalModules {
       class = "homeManager";
       specialArgs.modulesPath = "${homeManager}/modules";
@@ -98,7 +102,7 @@ let
           // config;
         }
       ]
-      ++ hmBaseModules;
+      ++ hmBaseModules hmPkgs;
     };
 
   mkActivationScript =
@@ -106,6 +110,7 @@ let
     pkgs.writeShellScript name (
       "set -euo pipefail\n"
       + lib.concatMapStringsSep "\n" (step: hmCfg.config.home.activation.${step}.data) [
+        "agentsInstructions"
         "agentsDirs"
         "agentsCommon"
         "agentsShare"
@@ -327,6 +332,49 @@ let
       };
       expected = "set at most one of bearerTokenEnvVar and bearerTokenFile";
     };
+    mcpAuthorizationHeaderWithToken = {
+      config = {
+        types.probe = mcpProbeType "cursor";
+        mcpServers.vault = {
+          url = "https://example.com/mcp";
+          headers.authorization = "Bearer literal";
+          bearerTokenEnvVar = "VAULT_TOKEN";
+        };
+      };
+      expected = "headers.Authorization cannot be combined with bearerTokenEnvVar or bearerTokenFile";
+    };
+    mcpKeyInSettings = {
+      config.types.probe = mcpProbeType "cursor" // {
+        homeDir = ".probe";
+        files."mcp.json".settings.mcpServers.manual.url = "https://example.com/mcp";
+      };
+      expected = "do not set the mcp.key 'mcpServers'";
+    };
+    mcpKeyInFunctionSettings = {
+      config.types.probe = mcpProbeType "cursor" // {
+        homeDir = ".probe";
+        files."mcp.json".settings =
+          { dir }:
+          {
+            mcpServers.manual.cwd = dir;
+          };
+      };
+      expected = "do not set the mcp.key 'mcpServers'";
+    };
+    mcpInvalidServiceEnvKey = {
+      config = {
+        types.probe = mcpProbeType "cursor";
+        mcpServers.local = {
+          url = "http://127.0.0.1:3999/mcp";
+          service = {
+            description = "bad environment";
+            execStart = "/bin/true";
+            environment."BAD-KEY" = "1";
+          };
+        };
+      };
+      expected = "service.environment: keys must be valid";
+    };
     mcpStdioWithHttpOpts = {
       config = {
         types.probe = mcpProbeType "cursor";
@@ -411,6 +459,14 @@ let
         files."mcp.json" = { };
       };
     };
+    zeroBackupKeep = {
+      types.probe = probeType // {
+        share = {
+          enable = true;
+          backupKeep = 0;
+        };
+      };
+    };
     emptyAliasTarget = {
       aliases.bad = "";
     };
@@ -446,7 +502,13 @@ let
     let
       evalOk =
         (builtins.tryEval (
-          builtins.deepSeq (map (a: a.assertion) (mkHomeUnchecked cfg).config.assertions) true
+          let
+            hmCfg = (mkHomeUnchecked cfg).config;
+          in
+          builtins.deepSeq [
+            (map (a: a.assertion) hmCfg.assertions)
+            hmCfg.home.activation.agentsShare.data
+          ] true
         )).success;
     in
     if !evalOk then "type:${name}" else throw "Expected nix-agents option type check to reject ${name}"
@@ -477,6 +539,10 @@ let
     in
     if homeManagerModules.agents != homeManagerModules.default then
       throw "Expected homeManagerModules.agents to equal homeManagerModules.default"
+    else if (builtins.tryEval (agentsLib.union "not a list").items).success then
+      throw "Expected agentsLib.union to reject a value that is not a list"
+    else if homeModules != homeManagerModules then
+      throw "Expected homeModules to equal homeManagerModules"
     else if agentsAliasHm.activationPackage.drvPath != defaultHm.activationPackage.drvPath then
       throw "Expected homeManagerModules.agents and default to build identical activation packages"
     else if missingSnippets != [ ] then
@@ -729,6 +795,12 @@ let
             };
             removed = agentsLib.delete;
             forced = agentsLib.force { a = 1; };
+            allow = agentsLib.union [
+              "a"
+              "b"
+              "a"
+            ];
+            deny = agentsLib.without [ "x" ];
           };
         "overwrite-conflict.json" = {
           onConflict = "overwrite";
@@ -742,6 +814,11 @@ let
           settings = {
             empty = { };
             only = true;
+            allow = agentsLib.union [
+              "a"
+              "a"
+            ];
+            deny = agentsLib.without [ "x" ];
           };
         };
       };
@@ -797,11 +874,16 @@ let
         jq -e '
           .plain == "declared"
           and .empty == {}
+          and .allow == ["a", "b"]
+          and (has("migrated") | not)
+          and (has("deny") | not)
           and .nested.key == "v1"
           and .forced == {"a": 1}
           and (.targetDir | endswith("/.probe-json"))
           and (has("removed") | not)
         ' "$HOME/.probe-json/warn.json"
+
+        test ! -e "$HOME/.agents/settings-warnings.log"
 
         touch -d '2021-02-03T04:05:06Z' "$HOME/.probe-json/warn.json"
         ino_before=$(stat -c '%i' "$HOME/.probe-json/warn.json")
@@ -811,7 +893,7 @@ let
         test "$(stat -c '%Y' "$HOME/.probe-json/warn.json")" = "$mtime_before"
 
         cat > "$HOME/.probe-json/warn.json" <<'EOF'
-        {"plain":"user-custom","nested":"scalar-parent","migrated":"old","removed":"drop-me","extra":"kept"}
+        {"plain":"user-custom","nested":"scalar-parent","migrated":"old","removed":"drop-me","extra":"kept","allow":["z","b"],"deny":["x","y","x"]}
         EOF
         chmod 0600 "$HOME/.probe-json/warn.json"
         cat > "$HOME/.probe-json/overwrite-conflict.json" <<'EOF'
@@ -821,7 +903,7 @@ let
         printf '{"stale":1}\n' > "$HOME/.probe-json/replace.json"
         chmod 0600 "$HOME/.probe-json/replace.json"
 
-        ${jsonOnlyActivation}
+        ${jsonOnlyActivation} 2>summary.log
 
         test "$(stat -c '%a' "$HOME/.probe-json/warn.json")" = 600
         test "$(stat -c '%a' "$HOME/.probe-json/overwrite-conflict.json")" = 600
@@ -832,14 +914,29 @@ let
           and .nested == "scalar-parent"
           and .migrated == "new"
           and .extra == "kept"
+          and .allow == ["z", "b", "a"]
+          and .deny == ["y"]
           and (has("removed") | not)
         ' "$HOME/.probe-json/warn.json"
         grep -F '.plain:' "$HOME/.agents/settings-warnings.log" >/dev/null
         grep -F 'parent .nested is "scalar-parent"' "$HOME/.agents/settings-warnings.log" >/dev/null
+        if grep "$(printf '\033')" "$HOME/.agents/settings-warnings.log" summary.log; then
+          echo "Expected plain text in the warnings file and the summary" >&2
+          exit 1
+        fi
+        test "$(cat summary.log)" = "WARN: nix-agents: 2 settings conflict(s) kept the existing value; see $HOME/.agents/settings-warnings.log"
+
+        printf '{"plain":null,"migrated":"other","allow":"scalar","deny":null}\n' > "$HOME/.probe-json/warn.json"
+        ${jsonOnlyActivation} 2>/dev/null
+        jq -e '.plain == null and .migrated == "other" and .allow == "scalar" and .deny == null' "$HOME/.probe-json/warn.json"
+        grep -F '.plain: expected unset or "declared", got null' "$HOME/.agents/settings-warnings.log"
+        grep -F '.migrated: expected "old" or "new", got "other"' "$HOME/.agents/settings-warnings.log"
+        grep -F '.allow: expected an array, got "scalar"' "$HOME/.agents/settings-warnings.log"
+        grep -F '.deny: expected an array, got null' "$HOME/.agents/settings-warnings.log"
 
         jq -e '.nested == {"key": "forced-by-overwrite"} and .empty == {} and .keep == 42' \
           "$HOME/.probe-json/overwrite-conflict.json"
-        jq -e '. == {"empty": {}, "only": true}' "$HOME/.probe-json/replace.json"
+        jq -e '. == {"allow": ["a"], "empty": {}, "only": true}' "$HOME/.probe-json/replace.json"
 
         rm -f "$HOME/.probe-json/replace.json"
         ln -s ${dummySource} "$HOME/.probe-json/replace.json"
@@ -849,11 +946,17 @@ let
         test "$(stat -c '%a' "$HOME/.probe-json/replace.json")" = 644
 
         printf '{broken json' > "$HOME/.probe-json/warn.json"
+        printf '{"a": 1,}' > "$HOME/.probe-json/overwrite-conflict.json"
+        printf '{"stale":1}\n' > "$HOME/.probe-json/replace.json"
         if ${jsonOnlyActivation} 2>err.log; then
           echo "Expected malformed JSON to fail" >&2
           exit 1
         fi
         grep -F "$HOME/.probe-json/warn.json" err.log >/dev/null
+        grep -F "$HOME/.probe-json/overwrite-conflict.json" err.log >/dev/null
+        grep -F 'could not parse 2 managed file(s)' err.log >/dev/null
+        jq -e '. == {"stale": 1}' "$HOME/.probe-json/replace.json"
+        printf '{}\n' > "$HOME/.probe-json/overwrite-conflict.json"
         test -z "$(find "$HOME/.probe-json" -name '.agents-merge.*' -o -name '.agents-overwrite.*')"
 
         printf '[1, 2, 3]\n' > "$HOME/.probe-json/warn.json"
@@ -928,6 +1031,26 @@ let
         };
         files."mcp_config.json" = { };
       };
+      additive = probeType // {
+        homeDir = ".additive";
+        mcp = {
+          format = "devin";
+          key = "mcpServers";
+          files = [ "mcp_config.json" ];
+          exclusive = false;
+        };
+        files."mcp_config.json".onConflict = "overwrite";
+      };
+      additiveEmpty = probeType // {
+        homeDir = ".additive-empty";
+        mcp = {
+          format = "devin";
+          key = "mcpServers";
+          files = [ "mcp_config.json" ];
+          exclusive = false;
+        };
+        files."mcp_config.json".onConflict = "overwrite";
+      };
     };
     mcpServers = {
       dunder = {
@@ -957,6 +1080,7 @@ let
           "claude"
           "cursor"
           "stdioOnly"
+          "additive"
         ];
       };
     };
@@ -981,6 +1105,11 @@ let
         jq -nc --arg p "Bearer __NIX_AGENTS_BEARER_TOKEN_FILE__:$HOME/unlisted_secret__" \
           '{unlistedProbe: $p}' > "$HOME/.cursor/mcp.json"
 
+        mkdir -p "$HOME/.stdio-only" "$HOME/.additive" "$HOME/.additive-empty"
+        for dir in .stdio-only .additive .additive-empty; do
+          printf '{"mcpServers":{"byAgent":{"url":"u"},"localStdio":{"stale":true}}}\n' > "$HOME/$dir/mcp_config.json"
+        done
+
         secretVal='sec"ret\val$literal__ok'
         printf '  %s \r\n\t' "$secretVal" > "$HOME/tok__dir/space key__1"
         printf '  \t\r\n' > "$HOME/tok__dir/empty_key"
@@ -990,6 +1119,11 @@ let
         test "$(stat -c '%a' "$HOME/.cursor/mcp.json")" = 600
         test "$(stat -c '%a' "$HOME/.claude/settings.json")" = 644
         test "$(stat -c '%a' "$HOME/.stdio-only/mcp_config.json")" = 644
+
+        jq -e '.mcpServers | keys == ["localStdio"]' "$HOME/.stdio-only/mcp_config.json"
+        jq -e '.mcpServers | .byAgent.url == "u" and .localStdio.args == ["--ok"] and (.localStdio | has("stale") | not)' \
+          "$HOME/.additive/mcp_config.json"
+        jq -e '.mcpServers | keys == ["byAgent", "localStdio"]' "$HOME/.additive-empty/mcp_config.json"
 
         if grep -F 'TOP_SECRET_UNLISTED_ORACLE' "$HOME/.cursor/mcp.json" >/dev/null; then
           echo "Unlisted bearerTokenFile placeholder was resolved!" >&2
@@ -1249,6 +1383,217 @@ let
         touch "$out"
       '';
 
+  mkUnshareHm =
+    { shareEnable, twoShares }:
+    mkHome {
+      instructions = dummySource;
+      types.probe = probeType // {
+        share = {
+          enable = shareEnable;
+          backupKeep = 2;
+        };
+        files = {
+          "policy.json" = {
+            strategy = "link";
+            settings.managed = true;
+          };
+          "settings.json".settings.theme = "dark";
+        };
+      };
+      instances = {
+        "probe.one" = { };
+        "probe.two" = {
+          share = twoShares;
+          instructions = if twoShares || !shareEnable then null else otherInstructions;
+        };
+      };
+    };
+  otherInstructions = pkgs.writeText "other-instructions.md" "other\n";
+  mkUnshareActivation = name: args: mkActivationScript name (mkUnshareHm args);
+  unshareActs = {
+    shared = mkUnshareActivation "agents-unshare-shared" {
+      shareEnable = true;
+      twoShares = true;
+    };
+    twoLeft = mkUnshareActivation "agents-unshare-two-left" {
+      shareEnable = true;
+      twoShares = false;
+    };
+    disabled = mkUnshareActivation "agents-unshare-disabled" {
+      shareEnable = false;
+      twoShares = true;
+    };
+  };
+  # An instance directory at the default share.dir of a type without sharing.
+  ownDirActivation = mkActivationScript "agents-own-dir-activation" (mkHome {
+    types.probe = probeType;
+    instances.probe = { };
+    instances."probe.other" = { };
+  });
+
+  unshareAndBackupsCheck =
+    pkgs.runCommand "agents-unshare-and-backups"
+      {
+        nativeBuildInputs = [
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.jq
+        ];
+      }
+      ''
+        set -euo pipefail
+        export HOME="$TMPDIR/unshare-home"
+        one="$HOME/.agents/.probe.one"
+        two="$HOME/.agents/.probe.two"
+        shared="$HOME/.agents/.probe"
+        mkdir -p "$one/projects" "$two" "$shared" "$HOME/outside"
+
+        printf 'p' > "$one/projects/p.txt"
+        printf 'n' > "$one/note.txt"
+        chmod 0600 "$one/note.txt"
+        printf 'e' > "$HOME/outside/ext.txt"
+        ln -s "$HOME/outside/ext.txt" "$two/own-link"
+        # home-manager's linkGeneration provides these links.
+        ln -s ${dummySource} "$shared/AGENTS.md"
+        ln -s ${dummySource} "$shared/policy.json"
+        ln -s ../../outside/ext.txt "$shared/ext.txt"
+
+        for stamp in 20200101-000000 20210101-000000 20210101-000000-2 20210101-000000-10; do
+          mkdir "$shared.backup-$stamp"
+        done
+        mkdir "$shared.backup-mine"
+        ${unshareActs.shared}
+        test -d "$shared.backup-mine"
+        test -d "$shared.backup-20210101-000000-10"
+        test ! -e "$shared.backup-20210101-000000-2"
+        test "$(find "$HOME/.agents" -maxdepth 1 -name '.probe.backup-2*' | wc -l)" = 2
+
+        for name in projects note.txt settings.json AGENTS.md policy.json ext.txt; do
+          test -L "$two/$name"
+        done
+        ln -s "$shared/gone.txt" "$two/gone.txt"
+
+        DRY_RUN=1 ${unshareActs.twoLeft} > dry.log
+        grep -F "would replace link $two/note.txt with a copy" dry.log
+        test -L "$two/note.txt"
+
+        ${unshareActs.twoLeft}
+        test -L "$one/note.txt"
+        for name in projects note.txt settings.json; do
+          test -e "$two/$name"
+          test ! -L "$two/$name"
+        done
+        test "$(cat "$two/projects/p.txt")" = p
+        test "$(stat -c '%a' "$two/note.txt")" = 600
+        jq -e '.theme == "dark"' "$two/settings.json"
+        for name in AGENTS.md policy.json gone.txt; do
+          test ! -e "$two/$name"
+          test ! -L "$two/$name"
+        done
+        test "$(readlink "$two/ext.txt")" = "$HOME/outside/ext.txt"
+        test "$(readlink "$two/own-link")" = "$HOME/outside/ext.txt"
+        test "$(cat "$shared/note.txt")" = n
+
+        printf 'changed' > "$two/note.txt"
+        ${unshareActs.twoLeft}
+        test "$(cat "$two/note.txt")" = changed
+        test "$(cat "$shared/note.txt")" = n
+        test -z "$(DRY_RUN=1 ${unshareActs.twoLeft})"
+
+        ${unshareActs.disabled}
+        test "$(cat "$one/note.txt")" = n
+        test ! -L "$one/note.txt"
+        test ! -L "$one/projects"
+        test "$(cat "$two/note.txt")" = changed
+        test "$(cat "$shared/note.txt")" = n
+        test -z "$(find "$one" "$two" -name '.agents-unshare.*')"
+
+        export HOME="$TMPDIR/own-dir-home"
+        mkdir -p "$HOME/.agents/.probe/versions" "$HOME/.agents/.probe.other"
+        printf 'v' > "$HOME/.agents/.probe/versions/1"
+        ln -s versions/1 "$HOME/.agents/.probe/current"
+        ln -s "$HOME/.agents/.probe/versions" "$HOME/.agents/.probe.other/versions"
+        ${ownDirActivation}
+        test "$(readlink "$HOME/.agents/.probe/current")" = versions/1
+        test -L "$HOME/.agents/.probe.other/versions"
+
+        touch "$out"
+      '';
+
+  dryRunCheck =
+    pkgs.runCommand "agents-dry-run"
+      {
+        nativeBuildInputs = [
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.gnugrep
+          pkgs.jq
+        ];
+      }
+      ''
+        set -euo pipefail
+        snapshot() {
+          find "$HOME" -printf '%P %y %m %i %T@ %l\n' | sort
+          find "$HOME" -type f -exec sha256sum {} + | sort
+        }
+        assert_dry() {
+          snapshot > before
+          DRY_RUN=1 "$1" > dry.log 2>dry-err.log
+          snapshot > after
+          cmp before after
+        }
+
+        export HOME="$TMPDIR/empty-home"
+        mkdir -p "$HOME"
+        for script in ${jsonOnlyActivation} ${tomlActivation} ${mcpTokensActivation} ${shareActPhase1} ${activation}; do
+          assert_dry "$script"
+          grep -F 'nix-agents: would create directory' dry.log >/dev/null
+        done
+
+        export HOME="$TMPDIR/token-home"
+        mkdir -p "$HOME/tok__dir"
+        printf 'DRY_SECRET' > "$HOME/tok__dir/space key__1"
+        assert_dry ${mcpTokensActivation}
+        if grep -F DRY_SECRET dry.log dry-err.log; then
+          echo "Dry run printed a token" >&2
+          exit 1
+        fi
+        ${mcpTokensActivation} 2>/dev/null
+        assert_dry ${mcpTokensActivation}
+        test ! -s dry.log
+
+        export HOME="$TMPDIR/merge-home"
+        mkdir -p "$HOME/.probe-json" "$HOME/.agents"
+        printf '{"plain":"user"}\n' > "$HOME/.probe-json/warn.json"
+        printf 'previous\n' > "$HOME/.agents/settings-warnings.log"
+        assert_dry ${jsonOnlyActivation}
+        grep -F "would merge settings into $HOME/.probe-json/warn.json" dry.log >/dev/null
+        grep -F "would overwrite $HOME/.probe-json/replace.json" dry.log >/dev/null
+        grep -F '.plain: expected unset or "declared", got "user"' dry.log >/dev/null
+
+        export HOME="$TMPDIR/share-home"
+        p1="$HOME/teamA/leaf"
+        p2="$HOME/teamB/leaf"
+        shared="$HOME/.agents/.probe"
+        mkdir -p "$p1/sessions" "$p2/sessions" "$shared"
+        printf '{"timestamp":1}\n' | tee "$p1/history.jsonl" > "$p2/history.jsonl"
+        printf 'old' > "$p1/notes.txt"
+        printf 'new' > "$p2/notes.txt"
+        touch -d '2022-01-01T00:00:00Z' "$p1/notes.txt"
+        printf 'x' > "$p1/drop-me.txt"
+        assert_dry ${shareActPhase1}
+        grep -F "would move $p1/sessions to $shared/sessions" dry.log >/dev/null
+        grep -F "would back up $p2/sessions and merge it into $shared/sessions" dry.log >/dev/null
+        grep -F "would back up $p2/history.jsonl and merge its history into $shared/history.jsonl" dry.log >/dev/null
+        grep -F "would back up $p2/notes.txt and replace the older $shared/notes.txt with it" dry.log >/dev/null
+        grep -F "would back up and discard $p1/drop-me.txt" dry.log >/dev/null
+        ${shareActPhase1}
+        assert_dry ${shareActPhase1}
+        test ! -s dry.log
+
+        touch "$out"
+      '';
+
   instanceDir = "agent state/profile's $literal";
   otherDir = "agent state/other profile";
   sharedDir = "agent state/shared's $literal";
@@ -1312,15 +1657,30 @@ let
       service = {
         description = "Test MCP daemon";
         execStart = "${pkgs.coreutils}/bin/true";
+        environment.GREETING = ''say "100%" $HOME'';
       };
     };
   };
+  darwinHm = mkHomeUncheckedWithPkgs (import pkgs.path { system = "aarch64-darwin"; }) {
+    mcpServers.daemon = {
+      url = "http://127.0.0.1:3888/mcp";
+      service = {
+        description = "Test MCP daemon";
+        execStart = "/bin/true";
+      };
+    };
+  };
+  serviceWarnings =
+    hmCfg: lib.filter (lib.hasInfix "mcpServers.daemon.service") hmCfg.config.warnings;
   systemdCheck =
     if pkgs.stdenv.hostPlatform.isLinux then
       let
         svc = hm.config.systemd.user.services."daemon-mcp".Service;
       in
-      svc.Restart == "on-failure" && svc.RestartSec == "2s"
+      svc.Restart == "on-failure"
+      && svc.RestartSec == "2s"
+      && svc.Environment == [ ''"GREETING=say \"100%%\" $HOME"'' ]
+      && serviceWarnings hm == [ ]
     else
       true;
   wrapperNames = [
@@ -1388,7 +1748,10 @@ let
         touch "$out"
       '';
 in
-assert systemdCheck || throw "Expected systemd user service RestartSec = 2s";
+assert systemdCheck || throw "Unexpected systemd user service definition";
+assert
+  builtins.length (serviceWarnings darwinHm) == 1
+  || throw "Expected a warning for mcpServers.<name>.service on Darwin";
 {
   validation = pkgs.writeText "agents-validation-cases" (
     lib.concatStringsSep "\n" (checkedAssertionCases ++ checkedTypeErrorCases ++ moduleInterfaceChecks)
@@ -1397,6 +1760,8 @@ assert systemdCheck || throw "Expected systemd user service RestartSec = 2s";
   merge-and-formats = mergeAndFormatsCheck;
   mcp-and-tokens = mcpAndTokensCheck;
   share-reconcile = shareReconcileCheck;
+  unshare-and-backups = unshareAndBackupsCheck;
+  dry-run = dryRunCheck;
   pbt = pbtCheck;
   wrappers-and-activation =
     pkgs.runCommand "agents-wrapper-and-activation"

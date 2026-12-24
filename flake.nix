@@ -19,14 +19,18 @@
     inputs.flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
       ];
 
       imports = [ inputs.treefmt-nix.flakeModule ];
 
-      flake.homeManagerModules = rec {
-        agents = ./default.nix;
-        default = agents;
+      flake = rec {
+        homeManagerModules = rec {
+          agents = ./default.nix;
+          default = agents;
+        };
+        homeModules = homeManagerModules;
       };
 
       perSystem =
@@ -71,7 +75,7 @@
               inherit pkgs home;
               homeManager = inputs.home-manager;
               module = inputs.self.homeManagerModules.default;
-              homeManagerModules = inputs.self.homeManagerModules;
+              inherit (inputs.self) homeManagerModules homeModules;
               readmePath = ./README.md;
             })
             // {

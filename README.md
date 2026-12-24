@@ -105,12 +105,12 @@ This configuration declares 4 agents packaged in nixpkgs (OpenCode works the sam
 
 - Nix with flakes enabled.
 - home-manager used from a flake, either standalone (`home-manager.lib.homeManagerConfiguration`) or as a NixOS / nix-darwin module.
-- The flake is checked on `x86_64-linux`; it also declares `aarch64-darwin`. `mcpServers.<name>.service` creates systemd user services and takes effect on Linux only.
+- The flake supports `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`; CI checks `x86_64-linux` and `aarch64-darwin`. `mcpServers.<name>.service` creates systemd user services and takes effect on Linux only.
 - `claude-code` and `cursor-cli` are unfree in nixpkgs. Set `config.allowUnfree = true` (or `allowUnfreePredicate`) on the `pkgs` you pass to home-manager.
 
 ## Installation
 
-Add the flake input and import `homeManagerModules.default` into your home-manager configuration. A complete standalone flake:
+Add the flake input and import `homeManagerModules.default` (also exported as `homeModules.default`) into your home-manager configuration. A complete standalone flake:
 
 ```nix
 {
@@ -315,7 +315,7 @@ The instances share nothing and the module manages no file until you set `share`
 - **Instructions:** `./AGENTS.md` is linked as `~/.agents/share/AGENTS.md`, `~/.agents/.claude/CLAUDE.md` and `~/.agents/.codex/AGENTS.md`.
 - **`settings.json`** in `~/.claude` and `~/.agents/.claude` gets merged on each activation:
   - The module writes `theme`, `permissions.defaultMode` and `env.CLAUDE_CODE_ENABLE_TELEMETRY` when they're missing. If you changed one of them, it keeps your value and logs a warning to `~/.claude/settings-warnings.log`.
-  - `env.DISABLE_TELEMETRY` changes from `"1"` to `""`; any other value stays.
+  - `env.DISABLE_TELEMETRY` changes from `"1"` to `""`; a missing key stays missing, and any other value stays and logs a warning.
   - `hooks` and `mcpServers` get replaced as a whole.
   - The other keys the agent wrote stay.
 - **`.claude.json`** in `~` and in each Claude instance directory receives `mcpServers` and keeps everything else (account, onboarding and project state).
@@ -409,7 +409,10 @@ With `types.<t>.share.enable = true`, each activation reconciles the instances o
   - files matching `share.keepFirst` (`*.sqlite`, `*.sqlite-shm`, `*.sqlite-wal`) keep the copy that reached the shared directory first;
   - names in `share.discard` and the instructions file get dropped;
   - any other file keeps the newer copy.
+- `<share.dir>.backup-<timestamp>/` directories stay until you delete them; with `share.backupKeep = n`, each activation keeps the newest `n` and deletes the older ones.
 - The module links into the instance the entries in `share.forceLinks`, the instructions file, the type's `config`-scoped files, and the rest of the shared directory that the instance lacks.
+
+An instance leaves the shared directory when you set `instances.<name>.share = false`, or `types.<t>.share.enable = false` for all of them. The next activation replaces each top-level link into `share.dir` in the instance directory with a copy of the shared entry, so quit the agent first. Links that lead to a missing entry or to a file home-manager links from the store are removed. This applies to every link into `share.dir` in an instance outside it, including links you made by hand. The shared directory and its backups stay in place for you to delete.
 
 ### State files stay per instance
 
@@ -441,21 +444,33 @@ Exclude `.credentials.json` (Claude Code) and `auth.json` (Codex) too, so that e
 | a plain value, `onConflict = "overwrite"` | written on each activation |
 | `agentsLib.force value` | the key is replaced by `value` as a whole |
 | `agentsLib.delete` | the key is removed |
-| `agentsLib.migrate { from = old; to = new; }` | `old` becomes `new`; any other value is kept and reported |
+| `agentsLib.migrate { from = old; to = new; }` | `old` becomes `new`; a missing key stays missing; any other value is kept and reported |
+| `agentsLib.union items` | the items the array lacks are appended, and a missing key becomes `items`; a value that isn't an array is kept and reported |
+| `agentsLib.without items` | the items are removed from the array; a missing key stays missing; a value that isn't an array is kept and reported |
 
-A missing or empty file starts from `{}`. A target that is a symlink starts from the content it points to and becomes a regular file; the module leaves the link target untouched. The module writes each file to a new temporary file in the same directory and renames it into place. A file that doesn't parse as JSON or TOML stops the activation with an error. Conflicts go to `warningsFile` as
+A key holding an explicit `null` counts as existing. In files with `strategy = "overwrite"` or `"link"`, which start from nothing, `migrate` writes `to`, `union` writes `items`, and `delete` and `without` write nothing.
+
+`union` suits arrays that both you and the agent add to:
+
+```nix
+types.claude.files."settings.json".settings.permissions.allow = agentsLib.union [ "Bash(git status)" ];
+```
+
+A missing or empty file starts from `{}`. A target that is a symlink starts from the content it points to and becomes a regular file; the module leaves the link target untouched. The module writes each file to a new temporary file in the same directory and renames it into place. Before writing any managed file, the module parses every `merge` target; if some don't parse as JSON or TOML, it reports all of them and stops the activation. Conflicts go to `warningsFile` as plain text
 
 ```
-WARN: claude settings: /home/alice/.claude/settings.json: .theme: expected null or "dark", got "light", skipping
+WARN: claude settings: /home/alice/.claude/settings.json: .theme: expected unset or "dark", got "light", skipping
 ```
 
-and the module recreates the file on each activation.
+and activation ends with a line on standard error giving their number and the path of the file. The module recreates the file on each activation that has conflicts and removes it otherwise.
 
 The module generates the operation list with `builtins.toJSON` into the store and jq reads it from there, so no value ends up interpolated into a shell command.
 
 ### MCP servers
 
 `types.<t>.mcp = { format; key; files; }` names the format, the top-level key and the managed files that receive the servers. A server goes to each type with `mcp` set unless `enableFor` lists the types.
+
+By default (`mcp.exclusive = true`), `mcpServers` is the complete list: `merge` replaces the key as a whole, so a server added from the agent, such as with `claude mcp add`, disappears on the next activation. With `mcp.exclusive = false`, `merge` replaces only the servers you declare and keeps the others. A server you stop declaring then stays in the file until you remove it there.
 
 | Server option | `claude` | `codex` | `cursor` | `opencode` | `devin` | `agy` |
 |---|---|---|---|---|---|---|
@@ -467,18 +482,21 @@ The module generates the operation list with `builtins.toJSON` into the store an
 
 `${VAR}` inside `url` or `headers` passes through unchanged for agents that expand it themselves.
 
-`mcpServers.<name>.service = { description; execStart; }` runs a local server once as the systemd user service `<name>-mcp`, so that all your agents connect to the same process over HTTP instead of starting their own copies. The [extras example](#wrappers-aliases-shell-functions-and-services) runs the Playwright MCP server this way.
+`mcpServers.<name>.service = { description; execStart; environment; }` runs a local server once as the systemd user service `<name>-mcp`, so that all your agents connect to the same process over HTTP instead of starting their own copies. The [extras example](#wrappers-aliases-shell-functions-and-services) runs the Playwright MCP server this way.
 
 ### Activation steps
 
-The module adds 4 `home.activation` entries, in this order:
+The module adds 5 `home.activation` entries, in this order:
 
-1. `agentsDirs` creates `baseDir`, `common.dir`, the shared directories and every instance directory.
-2. `agentsCommon` creates `common.ensureFiles` (empty, when they're missing) and `common.directories`.
-3. `agentsShare` reconciles the shared directories.
-4. `agentsFiles` writes `merge` and `overwrite` files.
+1. `agentsInstructions` runs before home-manager checks for file collisions and removes the instructions link of each instance that left the shared directory.
+2. `agentsDirs` creates `baseDir`, `common.dir`, the shared directories and every instance directory.
+3. `agentsCommon` creates `common.ensureFiles` (empty, when they're missing) and `common.directories`.
+4. `agentsShare` reconciles the shared directories and turns the links of instances outside them into copies.
+5. `agentsFiles` writes `merge` and `overwrite` files.
 
 Order your own steps with `lib.hm.dag.entryAfter [ "agentsDirs" ]` (or any of the names above).
+
+With `DRY_RUN` set, as `home-manager switch --dry-run` does, every entry prints the changes it would make (`nix-agents: would ...`) and the conflicts it finds, and changes nothing. The `agentsFiles` output is based on the files as they are, before the changes the earlier entries would make.
 
 ### Evaluation errors
 
@@ -487,9 +505,9 @@ All evaluation-time checks live in `validation.nix`:
 - Identifiers for types, executables, `zshFunctions`, and `mcpServers` entries with `service` set start with a letter, digit, or underscore and continue with letters, digits, underscores, dots, hyphens, or plus signs. Dots in instance names separate non-empty components.
 - Enabled main wrappers, extra wrappers, and aliases cannot share an executable name, and an alias cannot target itself. Each type requires `executable` when `package` is `null`.
 - Home-relative paths cannot be empty, absolute, or contain empty, `.` or `..` components. Instance directories, `types.<t>.homeDir`, enabled shared directories, and `common.dir` cannot overlap, and all output target paths across instructions and managed files (including `extraTargets`) must be unique.
-- `instances.<name>.env`, `mcpServers.<name>.env`, and `bearerTokenEnvVar` require valid shell variable names. Neither `env` nor `makeWrapperArgs` (`--set`, `--set-default`, `--unset`) can override the type's `envVar`.
-- A shared instance cannot set its own `instructions`. Managed files with `source` set cannot use `strategy = "merge"`, define non-empty `settings`, or appear in `mcp.files`.
-- An MCP server sets either `url` (HTTP) or `command` (stdio), not both. HTTP options (`headers`, `bearerTokenEnvVar`, `bearerTokenFile`, `service`) require `url`, stdio options (`args`, `env`) require `command`, `bearerTokenEnvVar` and `bearerTokenFile` cannot be combined, `bearerTokenFile` cannot target a `strategy = "link"` file, and every type in `enableFor` must declare `mcp` with files present in `types.<t>.files`.
+- `instances.<name>.env`, `mcpServers.<name>.env`, `mcpServers.<name>.service.environment`, and `bearerTokenEnvVar` require valid shell variable names. Neither `env` nor `makeWrapperArgs` (`--set`, `--set-default`, `--unset`) can override the type's `envVar`.
+- A shared instance cannot set its own `instructions`. Managed files with `source` set cannot use `strategy = "merge"`, define non-empty `settings`, or appear in `mcp.files`. The `settings` of a file in `mcp.files` cannot contain `mcp.key`; servers come from `mcpServers`.
+- An MCP server sets either `url` (HTTP) or `command` (stdio), not both. HTTP options (`headers`, `bearerTokenEnvVar`, `bearerTokenFile`, `service`) require `url`, stdio options (`args`, `env`) require `command`, `bearerTokenEnvVar` and `bearerTokenFile` cannot be combined with each other or with an `Authorization` header (in any letter case), `bearerTokenFile` cannot target a `strategy = "link"` file, and every type in `enableFor` must declare `mcp` with files present in `types.<t>.files`.
 
 ## Options
 
@@ -506,7 +524,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `common.instructionsFile` | string | `"AGENTS.md"` | Name of the instructions file in `common.dir`. |
 | `common.directories` | list of strings | `[ ]` | Subdirectories created in `common.dir`. |
 | `common.ensureFiles` | list of strings | `[ ]` | Files created empty in `common.dir` when missing. |
-| `warningsFile` | string | `"<baseDir>/settings-warnings.log"` | Log of `merge` conflicts from the last activation. |
+| `warningsFile` | string | `"<baseDir>/settings-warnings.log"` | Plain-text log of `merge` conflicts from the last activation. |
 | `types` | attribute set of type submodules | `{ }` | Agent programs, see below. |
 | `instances` | attribute set of instance submodules | `{ }` | Instances; the attribute name is the executable name. |
 | `aliases` | attribute set of strings | `{ }` | `aliases.<exe> = "<target>"` creates `<exe>` running `<target>` from `PATH`. |
@@ -530,7 +548,8 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `share.history.file` | string | `"history.jsonl"` | JSON Lines file merged across instances. |
 | `share.history.sortKey` | string | `".timestamp"` | jq expression the merged history is sorted by. |
 | `share.keepFirst` | list of strings | `[ "*.sqlite" "*.sqlite-shm" "*.sqlite-wal" ]` | Patterns for which the first copy wins. |
-| `mcp` | null or `{ format; key; files; }` | `null` | `format` is `"claude"`, `"codex"`, `"cursor"`, `"opencode"`, `"devin"` or `"agy"`; `key` is the top-level key; `files` are names in `files`. |
+| `share.backupKeep` | null or positive integer | `null` | Number of backup directories to keep; `null` keeps all of them. |
+| `mcp` | null or `{ format; key; files; exclusive; }` | `null` | `format` is `"claude"`, `"codex"`, `"cursor"`, `"opencode"`, `"devin"` or `"agy"`; `key` is the top-level key; `files` are names in `files`; `exclusive` (default `true`) makes `merge` drop servers that aren't declared. |
 | `files` | attribute set of file submodules | `{ }` | Managed files, see below. |
 
 ### `types.<type>.files.<name>`
@@ -542,7 +561,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `format` | `"json"` or `"toml"` | by file name | Serialization. |
 | `strategy` | `"merge"`, `"overwrite"` or `"link"` | `"merge"` | How the file reaches its targets. |
 | `source` | null or path | `null` | Copy or link this file instead of generating it; not allowed with `merge`. |
-| `settings` | attribute set, or function of `{ dir }` | `{ }` | Content; leaves may use `agentsLib.force`, `delete`, `migrate`. |
+| `settings` | attribute set, or function of `{ dir }` | `{ }` | Content; leaves may use `agentsLib.force`, `delete`, `migrate`, `union`, `without`. |
 | `onConflict` | `"warn"` or `"overwrite"` | `"warn"` | Behaviour of plain leaves under `merge`. |
 
 ### `instances.<name>`
@@ -553,7 +572,7 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `dir` | string | `"<baseDir>/.<name>"` | Configuration directory. |
 | `env` | attribute set of strings | `{ }` | Literal environment values for all wrappers of this instance. Cannot override the type's configuration-directory variable. |
 | `extraArgs` | list of strings | `[ ]` | Literal arguments prepended by all wrappers of this instance. |
-| `share` | bool | `true` | Join the type's shared directory when it's enabled. |
+| `share` | bool | `true` | Join the type's shared directory when it's enabled; outside it, links into it become copies. |
 | `instructions` | null or path | `null` | Instructions for an instance outside a shared directory; defaults to `programs.agents.instructions`. |
 | `wrapper.enable` | bool | `true` | Install the `<name>` executable. |
 | `wrapper.makeWrapperArgs` | list of strings | `[ ]` | Extra `makeWrapper` arguments. |
@@ -568,18 +587,20 @@ All options live under `programs.agents`. Paths are relative to the home directo
 | `command` | null or string | `null` | Local (stdio) server. |
 | `args` | list of strings | `[ ]` | Arguments of `command`. |
 | `env` | attribute set of strings | `{ }` | Environment of `command`. |
-| `headers` | attribute set of strings | `{ }` | HTTP headers. |
+| `headers` | attribute set of strings | `{ }` | HTTP headers. `Authorization` cannot be combined with a bearer token option. |
 | `bearerTokenEnvVar` | null or string | `null` | Name of the variable holding the bearer token. |
 | `bearerTokenFile` | null or string | `null` | Path of the file holding the bearer token (`~` allowed); `headersHelper` for `claude`, resolved at activation with mode `0600` for other formats. |
 | `enableFor` | list of strings | every type with `mcp` | Types that receive the server. |
-| `service` | null or `{ description; execStart; }` | `null` | Run the server as the systemd user service `<name>-mcp` with `Restart = "on-failure"` and `RestartSec = "2s"` (Linux). |
+| `service` | null or `{ description; execStart; environment; }` | `null` | Run the server as the systemd user service `<name>-mcp` with `Restart = "on-failure"` and `RestartSec = "2s"` (Linux). `environment` holds literal values, stored in the Nix store. |
 
 ## Limitations
 
 - Reconciliation and merging act on the top-level names of each directory.
-- The activation steps write files during `home-manager switch --dry-run` too.
+- `merge` rewrites a TOML file as a whole when a value changes: comments, key order and formatting are lost.
+- JSON files have to be strict JSON. Comments and trailing commas (JSONC) are parse errors, which stop the activation.
+- When an instance leaves the shared directory and its instructions differ from the shared ones, `home-manager switch --dry-run` reports a collision on the instructions file, because the dry run doesn't remove the old link.
 - `zshFunctions` targets zsh only.
-- `mcpServers.<name>.service` targets systemd only.
+- `mcpServers.<name>.service` targets systemd only. On macOS, evaluation warns and creates no service.
 
 ## Development
 

@@ -26,6 +26,25 @@ let
   sharingTypes = lib.filterAttrs (_: t: t.share.enable) cfg.types;
   homePath = agentsLib.homePath;
 
+  overlaps = a: b: a == b || lib.hasPrefix "${a}/" b || lib.hasPrefix "${b}/" a;
+  otherDirs =
+    lib.mapAttrsToList (_: inst: inst.dir) cfg.instances
+    ++ lib.concatMap (t: lib.optional (t.homeDir != null) t.homeDir) (lib.attrValues cfg.types);
+  # Instances whose links into the type's shared directory become copies. A disabled
+  # shared directory that is another managed directory never held a shared copy.
+  unsharedInstancesOf =
+    typeName:
+    let
+      t = cfg.types.${typeName};
+    in
+    if !t.share.enable && lib.any (overlaps t.share.dir) otherDirs then
+      { }
+    else
+      lib.filterAttrs (_: inst: !(t.share.enable && inst.share)) (instancesOf typeName);
+  shareStepTypes = lib.filterAttrs (
+    typeName: t: t.share.enable || unsharedInstancesOf typeName != { }
+  ) cfg.types;
+
   configDirsOf =
     t:
     lib.unique (lib.optional (t.homeDir != null) t.homeDir ++ lib.optional t.share.enable t.share.dir);
@@ -48,23 +67,40 @@ let
     in
     map (dir: "${dir}/${fileName}") dirs ++ file.extraTargets;
 
+  declaredSettings =
+    file: target:
+    if lib.isFunction file.settings then
+      file.settings { dir = dirOf "${homeDirectory}/${target}"; }
+    else
+      file.settings;
+
+  receivesServers = t: fileName: t.mcp != null && builtins.elem fileName t.mcp.files;
+
+  declaresMcpKey =
+    typeName: t: fileName: file:
+    receivesServers t fileName
+    && lib.any (target: declaredSettings file target ? ${t.mcp.key}) (
+      fileTargets typeName t fileName file
+    );
+
   fileSettings =
     typeName: t: fileName: file: target:
     let
-      base =
-        if lib.isFunction file.settings then
-          file.settings { dir = dirOf "${homeDirectory}/${target}"; }
-        else
-          file.settings;
+      base = declaredSettings file target;
       servers = mcpLib.render {
         inherit (t.mcp) format;
         inherit typeName;
       } cfg.mcpServers;
     in
-    if t.mcp != null && builtins.elem fileName t.mcp.files then
+    if !receivesServers t fileName then
+      base
+    else if t.mcp.exclusive then
       base // { ${t.mcp.key} = agentsLib.force servers; }
     else
-      base;
+      base
+      // lib.optionalAttrs (servers != { }) {
+        ${t.mcp.key} = lib.mapAttrs (_: agentsLib.force) servers;
+      };
 
   storeName = s: lib.strings.sanitizeDerivationName "agents-${s}";
 
@@ -85,10 +121,33 @@ let
   mkdir = lib.getExe' pkgs.coreutils "mkdir";
   mktemp = lib.getExe' pkgs.coreutils "mktemp";
   mv = lib.getExe' pkgs.coreutils "mv";
+  readlink = lib.getExe' pkgs.coreutils "readlink";
   realpath = lib.getExe' pkgs.coreutils "realpath";
   rm = lib.getExe' pkgs.coreutils "rm";
   stat = lib.getExe' pkgs.coreutils "stat";
   touch = lib.getExe' pkgs.coreutils "touch";
+  wc = lib.getExe' pkgs.coreutils "wc";
+
+  # The scripts run as child processes and read DRY_RUN from their environment.
+  exportDryRun = "if [[ -v DRY_RUN ]]; then export DRY_RUN; fi\n";
+
+  agentsEnsure = pkgs.writeShellScript "agents-ensure" ''
+    set -euo pipefail
+    kind=$1
+    path=$2
+    if [ "$kind" = directory ] && [ -d "$path" ]; then
+      exit 0
+    elif [ "$kind" = file ] && [ -f "$path" ]; then
+      exit 0
+    elif [[ -v DRY_RUN ]]; then
+      printf 'nix-agents: would create %s %s\n' "$kind" "$path"
+    elif [ "$kind" = directory ]; then
+      ${mkdir} -p "$path"
+    else
+      ${mkdir} -p "$(${dirname} "$path")"
+      ${touch} "$path"
+    fi
+  '';
 
   agentsResolveTokens = pkgs.writeShellScript "agents-resolve-tokens" ''
     set -euo pipefail
@@ -202,7 +261,7 @@ let
                 end
               ' 2>/dev/null); then
               printf 'ERROR: nix-agents: failed to parse toml file: %s\n' "$target" >&2
-              exit 1
+              return 1
             fi
             current=$(printf '%s' "$parsed" | ${jq} -c '.doc')
             valid_repr=1
@@ -219,7 +278,7 @@ let
               end
             ' "$target" 2>/dev/null); then
               printf 'ERROR: nix-agents: failed to parse json file: %s\n' "$target" >&2
-              exit 1
+              return 1
             fi
             current=$(printf '%s' "$parsed" | ${jq} -c '.doc')
             if [ "$(printf '%s' "$parsed" | ${jq} -r '.validRepr')" = true ]; then
@@ -238,6 +297,25 @@ let
     in
     pkgs.writeShellScript "agents-merge-${format}" ''
       set -euo pipefail
+
+      parse_target() {
+        valid_repr=0
+        if [ ! -e "$target" ]; then
+          current='{}'
+        elif [ ! -f "$target" ]; then
+          printf 'ERROR: nix-agents: failed to parse %s file: %s\n' ${lib.escapeShellArg format} "$target" >&2
+          return 1
+        else
+          ${parseInput}
+        fi
+      }
+
+      if [ "$1" = --check ]; then
+        target=$2
+        parse_target || exit 1
+        exit 0
+      fi
+
       target=$1
       ops=$2
       label=$3
@@ -252,26 +330,18 @@ let
       }
       trap cleanup EXIT
 
-      ${mkdir} -p "$(${dirname} "$target")"
       ${modeDetectionSnippet}
-
-      valid_repr=0
-      if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-        current='{}'
-      elif [ -L "$target" ] && [ ! -e "$target" ]; then
-        current='{}'
-      elif [ ! -f "$target" ]; then
-        printf 'ERROR: nix-agents: failed to parse %s file: %s\n' ${lib.escapeShellArg format} "$target" >&2
-        exit 1
-      else
-        ${parseInput}
-      fi
+      parse_target || exit 1
 
       out=$(printf '%s' "$current" \
         | ${jq} --slurpfile ops "$ops" --arg label "$label" --arg target "$target" -f ${./merge.jq})
       warnings=$(printf '%s' "$out" | ${jq} -r '.warnings[]')
       if [ -n "$warnings" ]; then
-        printf '%s\n' "$warnings" >> "$warnFile"
+        if [[ -v DRY_RUN ]]; then
+          printf '%s\n' "$warnings"
+        else
+          printf '%s\n' "$warnings" >> "$warnFile"
+        fi
       fi
       result=$(printf '%s' "$out" | ${jq} '.result')
       if [ "$hasSecrets" = 1 ]; then
@@ -286,6 +356,12 @@ let
         fi
       fi
 
+      if [[ -v DRY_RUN ]]; then
+        printf 'nix-agents: would merge settings into %s\n' "$target"
+        exit 0
+      fi
+
+      ${mkdir} -p "$(${dirname} "$target")"
       tmp=$(${mktemp} "$(${dirname} "$target")/.agents-merge.XXXXXX")
       ${writeOutput}
       ${chmod} "$mode" "$tmp"
@@ -313,11 +389,11 @@ let
             fi
             printf '%s' "$raw_json" \
               | ${agentsResolveTokens} "$tokenMap" \
-              | ${remarshal} -f json -t toml > "$tmp"
+              | ${remarshal} -f json -t toml
           ''
         else
           ''
-            ${agentsResolveTokens} "$tokenMap" < "$src" > "$tmp"
+            ${agentsResolveTokens} "$tokenMap" < "$src"
           '';
     in
     pkgs.writeShellScript "agents-overwrite-${format}" ''
@@ -334,15 +410,27 @@ let
       }
       trap cleanup EXIT
 
-      ${mkdir} -p "$(${dirname} "$target")"
+      render() {
+        if [ "$hasSecrets" = 1 ]; then
+          ${resolveSecretBody}
+        else
+          ${cat} "$src"
+        fi
+      }
+
       ${modeDetectionSnippet}
 
-      tmp=$(${mktemp} "$(${dirname} "$target")/.agents-overwrite.XXXXXX")
-      if [ "$hasSecrets" = 1 ]; then
-        ${resolveSecretBody}
-      else
-        ${cat} "$src" > "$tmp"
+      if [[ -v DRY_RUN ]]; then
+        if [ "$is_regular" = 1 ] && [ "$((8#$existing_mode))" -eq "$((8#$mode))" ] && render | ${cmp} -s - "$target"; then
+          exit 0
+        fi
+        printf 'nix-agents: would overwrite %s\n' "$target"
+        exit 0
       fi
+
+      ${mkdir} -p "$(${dirname} "$target")"
+      tmp=$(${mktemp} "$(${dirname} "$target")/.agents-overwrite.XXXXXX")
+      render > "$tmp"
 
       if [ "$is_regular" = 1 ] && [ "$((8#$existing_mode))" -eq "$((8#$mode))" ] && ${cmp} -s "$tmp" "$target"; then
         exit 0
@@ -436,6 +524,16 @@ let
     )
   );
 
+  mergeChecks = lib.filter (x: x != null) (
+    perTarget (
+      _: _: _: file: target:
+      if file.strategy == "merge" then
+        "${agentsMerge.${file.format}} --check ${homePath target}"
+      else
+        null
+    )
+  );
+
   instructionFiles =
     lib.optionalAttrs (cfg.instructions != null) (
       {
@@ -496,6 +594,11 @@ let
       makeWrapper ${lib.escapeShellArg target} "$out/bin/${name}" ${lib.escapeShellArgs args}
     '';
 
+  # systemd unquotes the C-style escapes that JSON strings use and expands `%` specifiers.
+  systemdEnvironment = lib.mapAttrsToList (
+    name: value: lib.replaceStrings [ "%" ] [ "%%" ] (builtins.toJSON "${name}=${value}")
+  );
+
   wrapperPackages = lib.concatLists (
     lib.mapAttrsToList (
       name: inst:
@@ -536,6 +639,7 @@ let
       configDirsOf
       instancesOf
       hasTokenFileFor
+      declaresMcpKey
       ;
   };
 in
@@ -545,11 +649,24 @@ in
   config = lib.mkMerge [
     {
       _module.args.agentsLib = {
-        inherit (agentsLib) force delete migrate;
+        inherit (agentsLib)
+          force
+          delete
+          migrate
+          union
+          without
+          ;
       };
     }
     (lib.mkIf cfg.enable {
       assertions = validationAssertions;
+
+      warnings = lib.optionals (!pkgs.stdenv.hostPlatform.isLinux) (
+        lib.mapAttrsToList (
+          name: _:
+          "programs.agents.mcpServers.${name}.service: services are created on Linux only; start the server yourself on this platform"
+        ) (lib.filterAttrs (_: srv: srv.service != null) cfg.mcpServers)
+      );
 
       home.packages =
         wrapperPackages
@@ -560,8 +677,31 @@ in
 
       home.file = instructionFiles // linkedFiles;
 
+      # An instance that left the shared directory still links its instructions there, which
+      # checkLinkTargets would report as a collision with the instance's own instructions.
+      home.activation.agentsInstructions = lib.hm.dag.entryBefore [ "checkLinkTargets" ] (
+        lib.concatStrings (
+          lib.concatLists (
+            lib.mapAttrsToList (
+              typeName: t:
+              lib.mapAttrsToList (_: inst: ''
+                if [ -L ${homePath "${inst.dir}/${t.instructionsFile}"} ] \
+                  && [ "$(${readlink} ${homePath "${inst.dir}/${t.instructionsFile}"})" = ${homePath "${t.share.dir}/${t.instructionsFile}"} ]; then
+                  if [[ -v DRY_RUN ]]; then
+                    printf 'nix-agents: would remove link %s\n' ${homePath "${inst.dir}/${t.instructionsFile}"}
+                  else
+                    ${rm} -f ${homePath "${inst.dir}/${t.instructionsFile}"}
+                  fi
+                fi
+              '') (unsharedInstancesOf typeName)
+            ) cfg.types
+          )
+        )
+      );
+
       home.activation.agentsDirs = lib.hm.dag.entryAfter [ "writeBoundary" ] (
-        lib.concatMapStringsSep "\n" (dir: "${mkdir} -p ${homePath dir}") (
+        exportDryRun
+        + lib.concatMapStringsSep "\n" (dir: "${agentsEnsure} directory ${homePath dir}") (
           [
             cfg.baseDir
             cfg.common.dir
@@ -578,21 +718,11 @@ in
             "agentsDirs"
           ]
           (
-            lib.concatMapStringsSep "\n" (
-              f:
-              let
-                path = homePath "${cfg.common.dir}/${f}";
-              in
-              ''
-                if [ ! -f ${path} ]; then
-                  ${mkdir} -p "$(${dirname} ${path})"
-                  ${touch} ${path}
-                fi
-              ''
-            ) cfg.common.ensureFiles
-            + lib.concatMapStringsSep "\n" (
-              d: "${mkdir} -p ${homePath "${cfg.common.dir}/${d}"}"
-            ) cfg.common.directories
+            exportDryRun
+            + lib.concatStringsSep "\n" (
+              map (f: "${agentsEnsure} file ${homePath "${cfg.common.dir}/${f}"}") cfg.common.ensureFiles
+              ++ map (d: "${agentsEnsure} directory ${homePath "${cfg.common.dir}/${d}"}") cfg.common.directories
+            )
           );
 
       home.activation.agentsShare =
@@ -603,21 +733,24 @@ in
             "linkGeneration"
           ]
           (
-            lib.concatMapStringsSep "\n" (
+            exportDryRun
+            + lib.concatMapStringsSep "\n" (
               typeName:
               let
-                t = sharingTypes.${typeName};
+                t = shareStepTypes.${typeName};
                 instructions = lib.optional (cfg.instructions != null) t.instructionsFile;
               in
               mkShare {
+                reconcile = t.share.enable;
                 sharedDir = t.share.dir;
                 profileDirs = lib.mapAttrsToList (_: inst: inst.dir) (sharedInstancesOf typeName);
+                unshareDirs = lib.mapAttrsToList (_: inst: inst.dir) (unsharedInstancesOf typeName);
                 exclude = lib.unique (t.share.exclude ++ instanceScopedNames t);
-                inherit (t.share) history keepFirst;
+                inherit (t.share) history keepFirst backupKeep;
                 forceLinks = lib.unique (t.share.forceLinks ++ instructions ++ configScopedNames t);
                 discard = lib.unique (t.share.discard ++ instructions);
               }
-            ) (lib.attrNames sharingTypes)
+            ) (lib.attrNames shareStepTypes)
           );
 
       home.activation.agentsFiles =
@@ -628,10 +761,30 @@ in
             "agentsShare"
           ]
           ''
+            ${exportDryRun}
+            parseFailures=0
+            ${lib.concatMapStringsSep "\n" (
+              check: "${check} || parseFailures=$((parseFailures + 1))"
+            ) mergeChecks}
+            if [ "$parseFailures" -gt 0 ]; then
+              printf 'ERROR: nix-agents: could not parse %s managed file(s); no managed file was written\n' "$parseFailures" >&2
+              exit 1
+            fi
+
             warnFile=${homePath cfg.warningsFile}
-            ${mkdir} -p "$(${dirname} "$warnFile")"
-            ${rm} -f "$warnFile"
+            if [[ ! -v DRY_RUN ]]; then
+              ${mkdir} -p "$(${dirname} "$warnFile")"
+              ${rm} -f "$warnFile"
+            fi
             ${lib.concatStringsSep "\n" activeFiles}
+            if [[ ! -v DRY_RUN ]] && [ -s "$warnFile" ]; then
+              summary=$(printf 'WARN: nix-agents: %s settings conflict(s) kept the existing value; see %s' "$(${wc} -l < "$warnFile")" "$warnFile")
+              if [ -t 2 ]; then
+                printf '\033[1;33m%s\033[0m\n' "$summary" >&2
+              else
+                printf '%s\n' "$summary" >&2
+              fi
+            fi
           '';
 
       programs.zsh.initContent = lib.mkIf (cfg.zshFunctions != { }) (
@@ -655,6 +808,9 @@ in
               ExecStart = srv.service.execStart;
               Restart = "on-failure";
               RestartSec = "2s";
+            }
+            // lib.optionalAttrs (srv.service.environment != { }) {
+              Environment = systemdEnvironment srv.service.environment;
             };
             Install.WantedBy = [ "default.target" ];
           }

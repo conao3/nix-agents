@@ -68,13 +68,24 @@ def random_value(rng: random.Random, depth: int = 0, allow_null: bool = True):
     return {k: random_value(rng, depth + 1, allow_null=allow_null) for k in keys}
 
 
+def random_ops(rng: random.Random, limit: int, allow_null: bool = True) -> list[dict]:
+    # The module flattens one attribute set, so no operation path equals or contains another.
+    ops: list[dict] = []
+    for _ in range(rng.randint(1, limit)):
+        op = random_op(rng, allow_null)
+        path = op["path"]
+        if all(path[: len(o["path"])] != o["path"][: len(path)] for o in ops):
+            ops.append(op)
+    return ops
+
+
 def random_op(rng: random.Random, allow_null: bool = True) -> dict:
     top = rng.choice(["m1", "m2", "m3"])
     if rng.random() < 0.45:
         path = [top]
     else:
         path = [top, rng.choice(["a", "b", "c"])]
-    kind = rng.choice(["force", "delete", "migrate"])
+    kind = rng.choice(["force", "delete", "set_if_absent", "migrate", "union", "without"])
     if not allow_null and kind == "delete":
         kind = "force"
     if kind == "force":
@@ -82,6 +93,10 @@ def random_op(rng: random.Random, allow_null: bool = True) -> dict:
         return {"op": "force", "path": path, "value": val}
     if kind == "delete":
         return {"op": "delete", "path": path}
+    if kind == "set_if_absent":
+        return {"op": kind, "path": path, "value": random_value(rng, 1, allow_null)}
+    if kind in ("union", "without"):
+        return {"op": kind, "path": path, "items": [rng.randint(0, 5) for _ in range(rng.randint(0, 3))]}
     from_val = None if allow_null and rng.random() < 0.5 else random_scalar(rng, allow_null)
     to_val = random_scalar(rng, allow_null=allow_null)
     return {"op": "migrate", "path": path, "from": from_val, "to": to_val}
@@ -123,6 +138,18 @@ def run_merge_case(
                 target.write_text("", encoding="utf-8")
 
         os.chmod(target, initial_mode)
+
+        before = snapshot_tree(root)
+        dry = subprocess.run(
+            [script, str(target), str(ops_file), "pbt", str(warn_file), "0", ""],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HOME": tmp, "DRY_RUN": "1"},
+        )
+        if dry.returncode != 0:
+            return False, f"dry run failed: {dry.stderr}"
+        if snapshot_tree(root) != before:
+            return False, "dry run changed files"
 
         res1 = subprocess.run(
             [script, str(target), str(ops_file), "pbt", str(warn_file), "0", ""],
@@ -182,7 +209,7 @@ def test_merge_properties(rng: random.Random) -> None:
         }
         for k in rng.sample(["m1", "m2", "m3"], k=rng.randint(0, 3)):
             doc[k] = random_value(rng, 0, allow_null=True)
-        ops = [random_op(rng, allow_null=True) for _ in range(rng.randint(1, 8))]
+        ops = random_ops(rng, 8, allow_null=True)
         mode = rng.choice([0o600, 0o644])
         ok, err = run_merge_case("json", doc, ops, mode)
         if not ok:
@@ -197,7 +224,7 @@ def test_merge_properties(rng: random.Random) -> None:
         }
         for k in rng.sample(["m1", "m2", "m3"], k=rng.randint(0, 2)):
             doc[k] = random_value(rng, 0, allow_null=False)
-        ops = [random_op(rng, allow_null=False) for _ in range(rng.randint(1, 6))]
+        ops = random_ops(rng, 6, allow_null=False)
         mode = rng.choice([0o600, 0o644])
         ok, err = run_merge_case("toml", doc, ops, mode)
         if not ok:
@@ -393,6 +420,9 @@ def test_share_fixed_point(rng: random.Random) -> None:
                     os.symlink(ext_target, p / "external-link.md")
 
             spec = {
+                "reconcile": True,
+                "backupKeep": None,
+                "unshareDirs": [],
                 "sharedDir": shared_rel,
                 "profileDirs": profile_rels,
                 "exclude": ["auth.json"],
@@ -405,6 +435,16 @@ def test_share_fixed_point(rng: random.Random) -> None:
             cfg_path.write_text(json.dumps(spec), encoding="utf-8")
 
             env = {**os.environ, "HOME": str(home)}
+            merges_history = any((home / rel / "history.jsonl").exists() for rel in profile_rels)
+            before = snapshot_tree(home)
+            dry = subprocess.run(
+                [SHARE_BIN, str(cfg_path)], capture_output=True, text=True, env={**env, "DRY_RUN": "1"}
+            )
+            if dry.returncode != 0:
+                fail("share-dry-run", trial, {"spec": spec}, f"dry run failed: {dry.stderr}")
+            if snapshot_tree(home) != before:
+                fail("share-dry-run", trial, {"spec": spec}, "dry run changed files")
+
             r1 = subprocess.run([SHARE_BIN, str(cfg_path)], capture_output=True, text=True, env=env)
             if r1.returncode != 0:
                 fail("share-fixed-point", trial, {"spec": spec}, f"run 1 failed: {r1.stderr}")
@@ -415,7 +455,9 @@ def test_share_fixed_point(rng: random.Random) -> None:
                 if bmode != 0o700:
                     fail("share-fixed-point", trial, {"backup": bname, "mode": oct(bmode)}, "backup not 0700")
 
-            if (shared / "history.jsonl").exists():
+            # Merging an instance history tightens the mode; a history only the shared
+            # directory has stays untouched.
+            if merges_history:
                 hmode = stat.S_IMODE((shared / "history.jsonl").lstat().st_mode)
                 if hmode != 0o600:
                     fail("share-fixed-point", trial, {"history_mode": oct(hmode)}, "history.jsonl not 0600")
@@ -432,6 +474,12 @@ def test_share_fixed_point(rng: random.Random) -> None:
             r2 = subprocess.run([SHARE_BIN, str(cfg_path)], capture_output=True, text=True, env=env)
             if r2.returncode != 0:
                 fail("share-fixed-point", trial, {"spec": spec}, f"run 2 failed: {r2.stderr}")
+
+            dry2 = subprocess.run(
+                [SHARE_BIN, str(cfg_path)], capture_output=True, text=True, env={**env, "DRY_RUN": "1"}
+            )
+            if dry2.returncode != 0 or dry2.stdout:
+                fail("share-dry-run", trial, {"stdout": dry2.stdout}, "dry run after reconciling reports changes")
 
             backups2 = sorted(str(p.name) for p in (home / ".agents").glob(".probe.backup-*"))
             snap2 = {

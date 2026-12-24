@@ -20,6 +20,15 @@ let
       inherit from to;
     };
 
+  arrayOp = name: items: {
+    ${opTag} = name;
+    items = lib.throwIfNot (builtins.isList items) "agentsLib.${name}: expected a list" items;
+  };
+
+  union = arrayOp "union";
+
+  without = arrayOp "without";
+
   flatten =
     onConflict: settings:
     let
@@ -35,10 +44,8 @@ let
         else
           [
             {
-              inherit path;
-              op = "migrate";
-              from = null;
-              to = value;
+              inherit path value;
+              op = "set_if_absent";
             }
           ];
       go =
@@ -65,15 +72,28 @@ let
 
   resolve =
     settings:
-    lib.mapAttrs (
-      _: v:
-      if isOp v then
-        v.value or v.to
-      else if builtins.isAttrs v then
-        resolve v
-      else
-        v
-    ) (lib.filterAttrs (_: v: !(isOp v && v.${opTag} == "delete")) settings);
+    lib.mapAttrs
+      (
+        _: v:
+        if isOp v then
+          v.value or v.to or (lib.unique v.items)
+        else if builtins.isAttrs v then
+          resolve v
+        else
+          v
+      )
+      (
+        lib.filterAttrs (
+          _: v:
+          !(
+            isOp v
+            && builtins.elem v.${opTag} [
+              "delete"
+              "without"
+            ]
+          )
+        ) settings
+      );
 in
 {
   # Expand HOME at runtime (failing if unset or empty) and keep the relative suffix literal.
@@ -83,6 +103,8 @@ in
     force
     delete
     migrate
+    union
+    without
     flatten
     resolve
     ;

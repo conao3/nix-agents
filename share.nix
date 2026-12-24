@@ -28,19 +28,36 @@ let
         printf '%s' "''${val%x}"
       }
 
+      # With DRY_RUN set, every step below prints what it would do and changes nothing.
+      # planned maps a shared name to the instance entry that would provide its content,
+      # and handled holds the instance entries that would become links or disappear.
+      dryRun=0
+      if [[ -v DRY_RUN ]]; then
+        dryRun=1
+      fi
+      declare -A planned=() handled=()
+      backupPlanned=0
+
+      would() {
+        printf 'nix-agents: would %s\n' "$1"
+      }
+
+      reconcile="$(readJsonField '.reconcile')"
+      backupKeep="$(readJsonField '.backupKeep // 0')"
       sharedRel="$(readJsonField '.sharedDir')"
       historyFile="$(readJsonField '.history.file')"
       historySortKey="$(readJsonField '.history.sortKey')"
 
       readarray -d ''' -t profileRels < <(jq -j '.profileDirs[] | ., "\u0000"' "$configFile")
+      readarray -d ''' -t unshareRels < <(jq -j '.unshareDirs[] | ., "\u0000"' "$configFile")
       readarray -d ''' -t excludePatterns < <(jq -j '.exclude[] | ., "\u0000"' "$configFile")
       readarray -d ''' -t keepFirstPatterns < <(jq -j '.keepFirst[] | ., "\u0000"' "$configFile")
       readarray -d ''' -t forceLinks < <(jq -j '.forceLinks[] | ., "\u0000"' "$configFile")
       readarray -d ''' -t discardNames < <(jq -j '.discard[] | ., "\u0000"' "$configFile")
 
       shared="$HOME/$sharedRel"
-      mkdir -p -- "$shared"
       sharedReal="$(realpath -m -- "$shared")"
+      sharedLexical="$(realpath -ms -- "$shared")"
 
       ts="$(date +%Y%m%d-%H%M%S)"
       backupRoot="$shared.backup-$ts"
@@ -54,6 +71,10 @@ let
 
       ensureBackupDir() {
         local sub="$1"
+        if [ "$dryRun" = 1 ]; then
+          backupPlanned=1
+          return 0
+        fi
         install -d -m 0700 -- "$backupRoot" "$backupRoot/$sub"
       }
 
@@ -71,6 +92,104 @@ let
         local resolved
         resolved="$(resolveLinkTarget "$1")"
         [[ "$resolved" == "$sharedReal/"* ]]
+      }
+
+      # Also recognizes links whose shared entry is itself a link leading elsewhere.
+      linksIntoShared() {
+        local raw lexical
+        raw="$(readlink -- "$1")"
+        if [[ "$raw" != /* ]]; then
+          raw="$(dirname -- "$1")/$raw"
+        fi
+        lexical="$(realpath -ms -- "$raw")"
+        [[ "$lexical" == "$sharedLexical/"* || "$lexical" == "$sharedReal/"* ]] || pointsIntoShared "$1"
+      }
+
+      linkEntry() {
+        local target="$1" path="$2"
+        if [ "$dryRun" = 1 ]; then
+          handled["$path"]=1
+          if [ ! -L "$path" ] || [ "$(readlink -- "$path")" != "$target" ]; then
+            would "link $path to $target"
+          fi
+          return 0
+        fi
+        ln -sfnT -- "$target" "$path"
+      }
+
+      removeLink() {
+        local path="$1"
+        if [ "$dryRun" = 1 ]; then
+          handled["$path"]=1
+          would "remove link $path"
+          return 0
+        fi
+        rm -f -- "$path"
+      }
+
+      materializeLink() {
+        local path="$1" source="$2"
+        if [ "$dryRun" = 1 ]; then
+          handled["$path"]=1
+          would "replace link $path with a copy of $source"
+          return 0
+        fi
+        unshareTmp="$(mktemp -d "$(dirname -- "$path")/.agents-unshare.XXXXXX")"
+        cp -a -- "$source" "$unshareTmp/item"
+        rm -f -- "$path"
+        mv -T -- "$unshareTmp/item" "$path"
+        rmdir -- "$unshareTmp"
+        unshareTmp=""
+      }
+
+      moveEntry() {
+        local path="$1" target="$2"
+        if [ "$dryRun" = 1 ]; then
+          planned["$(basename -- "$target")"]="$path"
+          would "move $path to $target"
+          return 0
+        fi
+        mv -- "$path" "$target"
+      }
+
+      # Prints the outcome of reconciling a regular file; the caller handles real runs.
+      planFile() {
+        local name="$1" path="$2" current="$3" target="$4"
+        handled["$path"]=1
+        if [ "$name" = "$historyFile" ]; then
+          would "back up $path and merge its history into $target"
+        elif agentsMatchesName "$name" "''${discardNames[@]}" \
+          && ! agentsMatchesPattern "$name" "''${keepFirstPatterns[@]}"; then
+          would "back up and discard $path"
+          handled["$path"]=discarded
+          return 0
+        elif [ ! -e "$current" ] && [ ! -L "$current" ]; then
+          would "back up $path and move it to $target"
+        elif ! agentsMatchesPattern "$name" "''${keepFirstPatterns[@]}" && [ "$path" -nt "$current" ]; then
+          would "back up $path and replace the older $target with it"
+        else
+          would "back up $path and replace it with a link to $target"
+          return 0
+        fi
+        planned["$name"]="$path"
+      }
+
+      # An instance outside the shared directory owns its entries. Entries that home-manager
+      # links from the store belong to the shared directory's configuration, so their links go.
+      unshareEntry() {
+        local path="$1" resolved
+        resolved="$(resolveLinkTarget "$path")"
+        if [[ "$resolved" == "$sharedReal/"* ]]; then
+          if [ -e "$resolved" ]; then
+            materializeLink "$path" "$resolved"
+          else
+            removeLink "$path"
+          fi
+        elif [[ "$resolved" == ${lib.escapeShellArg "${builtins.storeDir}/"}* ]]; then
+          removeLink "$path"
+        else
+          linkEntry "$resolved" "$path"
+        fi
       }
 
       agentsMatchesPattern() {
@@ -97,6 +216,28 @@ let
       }
 
       shopt -s dotglob nullglob globstar
+      if [ -d "$shared" ]; then
+        for unshareRel in "''${unshareRels[@]}"; do
+          p="$HOME/$unshareRel"
+          [ -d "$p" ] || continue
+          for path in "$p"/*; do
+            if [ -L "$path" ] && linksIntoShared "$path"; then
+              unshareEntry "$path"
+            fi
+          done
+        done
+      fi
+
+      if [ "$reconcile" != true ]; then
+        exit 0
+      fi
+
+      if [ ! -d "$shared" ] && [ "$dryRun" = 1 ]; then
+        would "create directory $shared"
+      elif [ ! -d "$shared" ]; then
+        mkdir -p -- "$shared"
+      fi
+
       for profileRel in "''${profileRels[@]}"; do
         p="$HOME/$profileRel"
         [ -d "$p" ] || continue
@@ -112,33 +253,32 @@ let
             if [ -L "$path" ] && pointsIntoShared "$path"; then
               linkTarget="$(resolveLinkTarget "$path")"
               if [ -e "$linkTarget" ]; then
-                unshareTmp="$(mktemp -d "$p/.agents-unshare.XXXXXX")"
-                cp -a -- "$linkTarget" "$unshareTmp/item"
-                rm -f -- "$path"
-                mv -T -- "$unshareTmp/item" "$path"
-                rmdir -- "$unshareTmp"
-                unshareTmp=""
+                materializeLink "$path" "$linkTarget"
               else
-                rm -f -- "$path"
+                removeLink "$path"
               fi
             fi
             continue
           fi
 
           target="$shared/$e"
+          current="''${planned["$e"]:-$target}"
           if [ -L "$path" ]; then
             if pointsIntoShared "$path"; then
-              ln -sfnT -- "$target" "$path"
+              linkEntry "$target" "$path"
             fi
             continue
           fi
 
           if [ -d "$path" ]; then
-            if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-              mv -- "$path" "$target"
-            elif [ ! -d "$target" ] || [ -L "$target" ]; then
+            if [ ! -e "$current" ] && [ ! -L "$current" ]; then
+              moveEntry "$path" "$target"
+            elif [ ! -d "$current" ] || [ -L "$current" ]; then
               printf 'ERROR: nix-agents: cannot reconcile directory %s with non-directory %s\n' "$path" "$target" >&2
               exit 1
+            elif [ "$dryRun" = 1 ]; then
+              ensureBackupDir "$profileId"
+              would "back up $path and merge it into $target"
             else
               ensureBackupDir "$profileId"
               cp -a -- "$path" "$bdir/"
@@ -152,11 +292,15 @@ let
               rm -rf -- "$path"
             fi
           else
-            if [ -d "$target" ] && [ ! -L "$target" ]; then
+            if [ -d "$current" ] && [ ! -L "$current" ]; then
               printf 'ERROR: nix-agents: cannot reconcile regular file %s with directory %s\n' "$path" "$target" >&2
               exit 1
             fi
             ensureBackupDir "$profileId"
+            if [ "$dryRun" = 1 ]; then
+              planFile "$e" "$path" "$current" "$target"
+              continue
+            fi
             cp -a -- "$path" "$bdir/"
             if [ "$e" = "$historyFile" ]; then
               if [ -e "$target" ] && [ ! -e "$backupRoot/_shared/$e" ]; then
@@ -201,7 +345,7 @@ let
               rm -f -- "$path"
             fi
           fi
-          ln -sfnT -- "$target" "$path"
+          linkEntry "$target" "$path"
         done
       done
 
@@ -217,13 +361,23 @@ let
             || agentsMatchesPattern "$reqBase" "''${excludePatterns[@]}"; then
             continue
           fi
+          if [ -n "''${handled["$p/$reqTop"]:-}" ] && [ "''${handled["$p/$reqTop"]}" != discarded ]; then
+            continue
+          fi
+          if [ "''${handled["$p/$reqTop"]:-}" = discarded ]; then
+            linkEntry "$shared/$reqTop" "$p/$reqTop"
+            continue
+          fi
           if [[ "$req" == */* ]]; then
             if [ -L "$p/$reqTop" ] && ! pointsIntoShared "$p/$reqTop"; then
               continue
             fi
-            mkdir -p -- "$(dirname -- "$shared/$req")"
+            if [ "$dryRun" = 0 ]; then
+              mkdir -p -- "$(dirname -- "$shared/$req")"
+            fi
             if [ ! -e "$p/$reqTop" ] && [ ! -L "$p/$reqTop" ]; then
-              ln -sfnT -- "$shared/$reqTop" "$p/$reqTop"
+              linkEntry "$shared/$reqTop" "$p/$reqTop"
+              continue
             fi
           else
             if [ -L "$p/$req" ] && ! pointsIntoShared "$p/$req"; then
@@ -232,7 +386,9 @@ let
           fi
           reqParent="$(dirname -- "$p/$req")"
           sharedReqParent="$(dirname -- "$shared/$req")"
-          mkdir -p -- "$reqParent" "$sharedReqParent"
+          if [ "$dryRun" = 0 ]; then
+            mkdir -p -- "$reqParent" "$sharedReqParent"
+          fi
           if [ "$(realpath -m -- "$reqParent")" = "$(realpath -m -- "$sharedReqParent")" ]; then
             continue
           fi
@@ -242,22 +398,47 @@ let
           if [ "$(realpath -m -- "$p/$req")" = "$(realpath -m -- "$shared/$req")" ]; then
             continue
           fi
-          ln -sfnT -- "$shared/$req" "$p/$req"
+          linkEntry "$shared/$req" "$p/$req"
         done
 
+        sharedNames=()
         for spath in "$shared"/*; do
-          se="$(basename -- "$spath")"
+          sharedNames+=("$(basename -- "$spath")")
+        done
+        for se in "''${sharedNames[@]}" "''${!planned[@]}"; do
           if [[ "$se" == .agents-history-merge.* ]]; then
             continue
           fi
           if agentsMatchesPattern "$se" "''${excludePatterns[@]}"; then
             continue
           fi
-          if [ ! -e "$p/$se" ] && [ ! -L "$p/$se" ]; then
-            ln -sfnT -- "$spath" "$p/$se"
+          if [ "''${handled["$p/$se"]:-}" = discarded ] \
+            || { [ -z "''${handled["$p/$se"]:-}" ] && [ ! -e "$p/$se" ] && [ ! -L "$p/$se" ]; }; then
+            linkEntry "$shared/$se" "$p/$se"
           fi
         done
       done
+
+      if [ "$backupKeep" -gt 0 ]; then
+        backups=()
+        for backup in "$shared".backup-*; do
+          if [ -d "$backup" ] && [ ! -L "$backup" ] \
+            && [[ "''${backup#"$shared.backup-"}" =~ ^[0-9]{8}-[0-9]{6}(-[0-9]+)?$ ]]; then
+            backups+=("$backup")
+          fi
+        done
+        excess=$((''${#backups[@]} + backupPlanned - backupKeep))
+        if [ "$excess" -gt 0 ]; then
+          readarray -d ''' -t backups < <(printf '%s\0' "''${backups[@]}" | sort -zV)
+          for backup in "''${backups[@]:0:excess}"; do
+            if [ "$dryRun" = 1 ]; then
+              would "delete old backup $backup"
+            else
+              rm -rf -- "$backup"
+            fi
+          done
+        fi
+      fi
     '';
   };
 in

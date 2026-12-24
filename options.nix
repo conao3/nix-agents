@@ -68,8 +68,12 @@ let
             Content as an attrset. Leaves may be wrapped with the helpers from
             the `agentsLib` module argument: `force v` replaces the subtree,
             `delete` removes the key, `migrate { from; to; }` rewrites `from`
-            to `to` and leaves other values alone. A function receives
-            `{ dir }`, the absolute directory of the target.
+            to `to` and leaves a missing key and other values alone,
+            `union items` appends the items an array lacks, and
+            `without items` removes the items from an array. A function
+            receives `{ dir }`, the absolute directory of the target.
+            {option}`mcp.key` cannot be set here in a file listed in
+            {option}`mcp.files`.
           '';
         };
         onConflict = mkOption {
@@ -171,6 +175,15 @@ let
             ];
             description = "Patterns for which the first copy reaching the shared directory wins.";
           };
+          backupKeep = mkOption {
+            type = types.nullOr types.ints.positive;
+            default = null;
+            example = 5;
+            description = ''
+              Number of `<share.dir>.backup-<timestamp>` directories to keep;
+              each activation deletes the older ones. `null` keeps all of them.
+            '';
+          };
         };
         mcp = mkOption {
           type = types.nullOr (
@@ -194,6 +207,17 @@ let
                 files = mkOption {
                   type = types.listOf types.str;
                   description = "Names in {option}`files` that receive the servers.";
+                };
+                exclusive = mkOption {
+                  type = types.bool;
+                  default = true;
+                  description = ''
+                    Whether `merge` replaces {option}`key` as a whole, which
+                    removes servers added by the agent (such as with
+                    `claude mcp add`). `false` replaces only the declared
+                    servers and keeps the others, including servers that are
+                    no longer declared.
+                  '';
                 };
               };
             }
@@ -239,7 +263,11 @@ let
         share = mkOption {
           type = types.bool;
           default = true;
-          description = "Join the type's shared directory when it is enabled.";
+          description = ''
+            Join the type's shared directory when it is enabled. An instance
+            outside the shared directory gets its links into it replaced with
+            copies of the shared entries.
+          '';
         };
         instructions = mkOption {
           type = types.nullOr types.path;
@@ -328,7 +356,11 @@ let
       headers = mkOption {
         type = types.attrsOf types.str;
         default = { };
-        description = "HTTP headers sent to {option}`url`.";
+        description = ''
+          HTTP headers sent to {option}`url`. `Authorization` cannot be
+          combined with {option}`bearerTokenEnvVar` or
+          {option}`bearerTokenFile`.
+        '';
       };
       bearerTokenEnvVar = mkOption {
         type = types.nullOr (types.strMatching "[A-Za-z_][A-Za-z0-9_]*");
@@ -366,13 +398,25 @@ let
                 type = types.str;
                 description = "Command line of the long-running server.";
               };
+              environment = mkOption {
+                type = types.attrsOf types.str;
+                default = { };
+                example = {
+                  LOG_LEVEL = "info";
+                };
+                description = ''
+                  Literal environment of the service. Values are stored in the
+                  Nix store; do not put secrets here.
+                '';
+              };
             };
           }
         );
         default = null;
         description = ''
           Run the server as the systemd user service `<name>-mcp` so every
-          agent shares one process. Linux only.
+          agent shares one process. On other platforms the service is not
+          created and evaluation emits a warning.
         '';
       };
     };
@@ -418,7 +462,7 @@ in
       type = types.str;
       default = "${cfg.baseDir}/settings-warnings.log";
       defaultText = lib.literalExpression ''"''${baseDir}/settings-warnings.log"'';
-      description = "Log of `merge` conflicts from the last activation, relative to the home directory.";
+      description = "Plain-text log of `merge` conflicts from the last activation, relative to the home directory.";
     };
     types = mkOption {
       type = types.attrsOf typeModule;

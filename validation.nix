@@ -7,6 +7,7 @@
   configDirsOf,
   instancesOf,
   hasTokenFileFor,
+  declaresMcpKey,
 }:
 let
   validName = name: builtins.match "[A-Za-z0-9_][A-Za-z0-9_.+-]*" name != null;
@@ -266,6 +267,10 @@ map (path: {
           assertion = file.source == null || !(t.mcp != null && builtins.elem fileName t.mcp.files);
           message = "programs.agents.types.${name}.files.${fileName}: source cannot be used for a file listed in mcp.files";
         }
+        {
+          assertion = !(declaresMcpKey name t fileName file);
+          message = "programs.agents.types.${name}.files.${fileName}.settings: do not set the mcp.key '${t.mcp.key}'; declare the servers in programs.agents.mcpServers";
+        }
       ]) t.files
     )
   ) cfg.types
@@ -339,12 +344,22 @@ map (path: {
         message = "programs.agents.mcpServers.${name}: headers, bearerTokenEnvVar, bearerTokenFile, and service require url (HTTP server), not command";
       }
       {
+        assertion =
+          (srv.bearerTokenEnvVar == null && srv.bearerTokenFile == null)
+          || !(lib.any (header: lib.toLower header == "authorization") (lib.attrNames srv.headers));
+        message = "programs.agents.mcpServers.${name}: headers.Authorization cannot be combined with bearerTokenEnvVar or bearerTokenFile";
+      }
+      {
         assertion = srv.url == null || (srv.args == [ ] && srv.env == { });
         message = "programs.agents.mcpServers.${name}: args and env require command (stdio server), not url";
       }
       {
         assertion = lib.all validEnvName (lib.attrNames srv.env);
         message = "programs.agents.mcpServers.${name}.env: keys must be valid shell environment variable names";
+      }
+      {
+        assertion = srv.service == null || lib.all validEnvName (lib.attrNames srv.service.environment);
+        message = "programs.agents.mcpServers.${name}.service.environment: keys must be valid shell environment variable names";
       }
       {
         assertion = srv.service == null || validName name;
