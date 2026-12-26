@@ -405,7 +405,7 @@ With `types.<t>.share.enable = true`, each activation reconciles the instances o
 - Symlinks get pointed at the shared directory.
 - Directories move into the shared directory. If the shared directory already has one, the module adds the entries without overwriting.
 - Regular files get copied to `<share.dir>.backup-<timestamp>/` first, then:
-  - `share.history.file` (`history.jsonl`) gets merged with the shared copy, deduplicated and sorted by `share.history.sortKey`;
+  - `share.history.file` (`history.jsonl`, or a path such as `logs/history.jsonl`) gets merged with the shared copy, deduplicated and sorted by `share.history.sortKey`;
   - files matching `share.keepFirst` (`*.sqlite`, `*.sqlite-shm`, `*.sqlite-wal`) keep the copy that reached the shared directory first;
   - names in `share.discard` and the instructions file get dropped;
   - any other file keeps the newer copy.

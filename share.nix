@@ -37,6 +37,7 @@ let
       fi
       declare -A planned=() handled=()
       backupPlanned=0
+      historyPlanned=0
 
       would() {
         printf 'nix-agents: would %s\n' "$1"
@@ -215,6 +216,45 @@ let
         return 1
       }
 
+      # Merges an instance's history into the shared one and reports in historyMerged
+      # whether that worked. Call it as a plain command to keep errexit in effect.
+      mergeHistory() {
+        local path="$1" target="$shared/$historyFile" query
+        historyMerged=0
+        if [ -e "$target" ] && [ ! -e "$backupRoot/_shared/$historyFile" ]; then
+          ensureBackupDir "_shared"
+          (cd -- "$shared" && cp -a --parents -- "$historyFile" "$backupRoot/_shared/")
+        fi
+        historyTmp="$(mktemp "$shared/.agents-history-merge.XXXXXX")"
+        chmod 0600 -- "$historyTmp"
+        query="split(\"\\n\") | map(sub(\"\\r$\"; \"\") | select(length > 0) | try fromjson catch empty | select(type == \"object\")) | unique | sort_by((try (''${historySortKey}) catch null) // 0) | .[]"
+        if {
+          if [ -e "$target" ]; then
+            cat -- "$target"
+            printf '\n'
+          fi
+          cat -- "$path"
+        } | jq -Rcs "$query" > "$historyTmp" 2>/dev/null; then
+          mv -f -T -- "$historyTmp" "$target"
+          historyMerged=1
+        else
+          rm -f -- "$historyTmp"
+          printf 'WARN: nix-agents: failed to merge history %s into %s; keeping instance copy\n' "$path" "$target" >&2
+        fi
+        historyTmp=""
+      }
+
+      # Whether the directory entry holds a history file of its own, not one behind a link.
+      holdsHistory() {
+        local name="$1" path="$2" nested
+        [[ "$historyFile" == "$name/"* ]] || return 1
+        nested="$path/''${historyFile#"$name/"}"
+        [ -f "$nested" ] && [ ! -L "$nested" ] || return 1
+        [ "$(realpath -- "$nested")" = "$(realpath -- "$path")/''${historyFile#"$name/"}" ] || return 1
+        ! agentsMatchesPattern "$historyFile" "''${excludePatterns[@]}" \
+          && ! agentsMatchesPattern "$(basename -- "$historyFile")" "''${excludePatterns[@]}"
+      }
+
       shopt -s dotglob nullglob globstar
       if [ -d "$shared" ]; then
         for unshareRel in "''${unshareRels[@]}"; do
@@ -238,10 +278,29 @@ let
         mkdir -p -- "$shared"
       fi
 
+      # team/a and team__a both map to team__a, so later ones get a free numeric suffix.
+      # _shared holds the backup of the shared history.
+      declare -A plainIds=() usedIds=([_shared]=1) profileIds=()
+      for profileRel in "''${profileRels[@]}"; do
+        plainIds["''${profileRel//\//__}"]=1
+      done
+      for profileRel in "''${profileRels[@]}"; do
+        plainId="''${profileRel//\//__}"
+        profileId="$plainId"
+        suffix=1
+        while [ -n "''${usedIds["$profileId"]:-}" ] \
+          || { [ "$suffix" -gt 1 ] && [ -n "''${plainIds["$profileId"]:-}" ]; }; do
+          suffix=$((suffix + 1))
+          profileId="$plainId-$suffix"
+        done
+        usedIds["$profileId"]=1
+        profileIds["$profileRel"]="$profileId"
+      done
+
       for profileRel in "''${profileRels[@]}"; do
         p="$HOME/$profileRel"
         [ -d "$p" ] || continue
-        profileId="''${profileRel//\//__}"
+        profileId="''${profileIds["$profileRel"]}"
         bdir="$backupRoot/$profileId"
 
         for path in "$p"/*; do
@@ -278,10 +337,22 @@ let
               exit 1
             elif [ "$dryRun" = 1 ]; then
               ensureBackupDir "$profileId"
+              if holdsHistory "$e" "$path"; then
+                if [ "$historyPlanned" = 1 ] || [ -e "$current/''${historyFile#"$e/"}" ]; then
+                  would "back up $p/$historyFile and merge its history into $shared/$historyFile"
+                fi
+                historyPlanned=1
+              fi
               would "back up $path and merge it into $target"
             else
               ensureBackupDir "$profileId"
               cp -a -- "$path" "$bdir/"
+              if [ -e "$shared/$historyFile" ] && [ ! -d "$shared/$historyFile" ] && holdsHistory "$e" "$path"; then
+                mergeHistory "$p/$historyFile"
+                if [ "$historyMerged" = 0 ]; then
+                  continue
+                fi
+              fi
               for sub in "$path"/**; do
                 if [ -L "$sub" ] && pointsIntoShared "$sub"; then
                   rm -f -- "$sub"
@@ -303,30 +374,11 @@ let
             fi
             cp -a -- "$path" "$bdir/"
             if [ "$e" = "$historyFile" ]; then
-              if [ -e "$target" ] && [ ! -e "$backupRoot/_shared/$e" ]; then
-                ensureBackupDir "_shared"
-                cp -a -- "$target" "$backupRoot/_shared/"
-              fi
-              historyTmp="$(mktemp "$shared/.agents-history-merge.XXXXXX")"
-              chmod 0600 -- "$historyTmp"
-              historyQuery="split(\"\\n\") | map(sub(\"\\r$\"; \"\") | select(length > 0) | try fromjson catch empty | select(type == \"object\")) | unique | sort_by((try (''${historySortKey}) catch null) // 0) | .[]"
-              if {
-                if [ -e "$target" ]; then
-                  cat -- "$target"
-                  printf '\n'
-                fi
-                cat -- "$path"
-              } | jq -Rcs "$historyQuery" > "$historyTmp" 2>/dev/null; then
-                chmod 0600 -- "$historyTmp"
-                mv -f -T -- "$historyTmp" "$target"
-                historyTmp=""
-                rm -f -- "$path"
-              else
-                rm -f -- "$historyTmp"
-                historyTmp=""
-                printf 'WARN: nix-agents: failed to merge history %s into %s; keeping instance copy\n' "$path" "$target" >&2
+              mergeHistory "$path"
+              if [ "$historyMerged" = 0 ]; then
                 continue
               fi
+              rm -f -- "$path"
             elif agentsMatchesPattern "$e" "''${keepFirstPatterns[@]}"; then
               if [ ! -e "$target" ] && [ ! -L "$target" ]; then
                 mv -- "$path" "$target"

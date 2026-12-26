@@ -321,6 +321,43 @@ let
       };
       expected = "duplicate target path";
     };
+    warningsFileOverManagedFile = {
+      config = {
+        warningsFile = ".probe/settings.json";
+        types.probe = probeType // {
+          homeDir = ".probe";
+          files."settings.json".settings.a = 1;
+        };
+      };
+      expected = "warningsFile: '.probe/settings.json' is also used by types.probe.files.settings.json (.probe)";
+    };
+    warningsFileOverExtraTarget = {
+      config = {
+        warningsFile = ".extra.json";
+        types.probe = probeType // {
+          files."cfg.json".extraTargets = [ ".extra.json" ];
+        };
+      };
+      expected = "warningsFile: '.extra.json' is also used by types.probe.files.cfg.json.extraTargets[0]";
+    };
+    warningsFileOverEnsuredFile = {
+      config = {
+        warningsFile = ".agents/common/notes.md";
+        common.dir = ".agents/common";
+        common.ensureFiles = [ "notes.md" ];
+      };
+      expected = "warningsFile: '.agents/common/notes.md' is also used by common.ensureFiles";
+    };
+    warningsFileOverLinkedHistory = {
+      config = {
+        warningsFile = "team/one/history.jsonl";
+        types.probe = probeType // {
+          share.enable = true;
+        };
+        instances."probe.one".dir = "team/one";
+      };
+      expected = "warningsFile: 'team/one/history.jsonl' is also used by types.probe (team/one)";
+    };
     mcpBothBearerTokens = {
       config = {
         types.probe = mcpProbeType "cursor";
@@ -1178,25 +1215,50 @@ let
 
           "$resolve_script" "$TMPDIR/fifo-map.json" < "$TMPDIR/fifo-in.json" > "$TMPDIR/fifo-out.json" &
           res_pid=$!
-          {
-            printf '%s' "$canary"
-            sleep 0.2
-          } > "$fifo" &
-          writer_pid=$!
-          sleep 0.08
+          # Opening both ends never blocks, and the reader sees no end of file, so it
+          # stays alive, until this descriptor is closed.
+          exec {fifo_fd}<> "$fifo"
+          printf '%s' "$canary" >&"$fifo_fd"
+          fail_fifo() {
+            echo "$1" >&2
+            kill "$res_pid" 2>/dev/null || true
+            exit 1
+          }
+          in_resolver() {
+            local pid=$1 key value ppid
+            while [ "$pid" != "$res_pid" ]; do
+              ppid=0
+              while read -r key value; do
+                if [ "$key" = PPid: ]; then ppid=$value; fi
+              done 2>/dev/null < "/proc/$pid/status" || return 1
+              [ "$ppid" -gt 1 ] || return 1
+              pid=$ppid
+            done
+          }
+          reader=""
+          deadline=$((SECONDS + 30))
+          while [ -z "$reader" ]; do
+            [ "$SECONDS" -lt "$deadline" ] || fail_fifo "Resolver never opened the token file"
+            for fd in /proc/[0-9]*/fd/*; do
+              pid=''${fd#/proc/}
+              pid=''${pid%%/*}
+              if [ "$fd" -ef "$fifo" ] && [ "$pid" != "$$" ] && in_resolver "$pid"; then
+                reader=$pid
+                break
+              fi
+            done
+            sleep 0.01
+          done
+          tr '\0' ' ' < "/proc/$reader/cmdline" | grep -F -- '--rawfile' >/dev/null \
+            || fail_fifo "Token file was not read through --rawfile"
           for pdir in /proc/[0-9]*; do
             pid=''${pdir#/proc/}
-            [ -r "$pdir/status" ] && [ -r "$pdir/cmdline" ] || continue
-            ppid=$(grep -E '^PPid:' "$pdir/status" 2>/dev/null | tr -dc '0-9' || true)
-            if [ "$pid" = "$res_pid" ] || [ "$ppid" = "$res_pid" ]; then
-              if tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null | grep -F "$canary" >/dev/null; then
-                echo "Token canary leaked into process argv (pid=$pid)!" >&2
-                kill "$writer_pid" "$res_pid" 2>/dev/null || true
-                exit 1
-              fi
+            in_resolver "$pid" || continue
+            if tr '\0' ' ' 2>/dev/null < "$pdir/cmdline" | grep -F "$canary" >/dev/null; then
+              fail_fifo "Token canary leaked into process argv (pid=$pid)!"
             fi
           done
-          wait "$writer_pid"
+          exec {fifo_fd}>&-
           wait "$res_pid"
           jq -e --arg exp "Bearer $canary" '.Authorization == $exp' "$TMPDIR/fifo-out.json"
         fi
@@ -1204,68 +1266,60 @@ let
         touch "$out"
       '';
 
-  shareHmPhase1 = mkHome {
-    types.probe = probeType // {
-      share = {
-        enable = true;
-        dir = ".agents/.probe";
-        exclude = [ "only-local.txt" ];
-        forceLinks = [ "config/extra.json" ];
-        discard = [ "drop-me.txt" ];
-        keepFirst = [ "*.sqlite" ];
+  mkShareHm =
+    exclude:
+    mkHome {
+      types.probe = probeType // {
+        share = {
+          enable = true;
+          dir = ".agents/.probe";
+          inherit exclude;
+          forceLinks = [ "config/extra.json" ];
+          discard = [ "drop-me.txt" ];
+          keepFirst = [ "*.sqlite" ];
+        };
+        files = {
+          "config/mcp_config.json" = {
+            scope = "config";
+            strategy = "overwrite";
+            settings.sharedMcp = true;
+          };
+          "inst-state.json" = {
+            scope = "instances";
+            settings.perInstance = true;
+          };
+        };
       };
-      files = {
-        "config/mcp_config.json" = {
-          scope = "config";
-          strategy = "overwrite";
-          settings.sharedMcp = true;
-        };
-        "inst-state.json" = {
-          scope = "instances";
-          settings.perInstance = true;
-        };
+      instances = {
+        "probe.one".dir = "teamA/leaf";
+        "probe.two".dir = "teamB/leaf";
       };
     };
-    instances = {
-      "probe.one".dir = "teamA/leaf";
-      "probe.two".dir = "teamB/leaf";
-    };
-  };
-  shareActPhase1 = mkActivationScript "agents-share-phase1" shareHmPhase1;
+  shareActPhase1 = mkActivationScript "agents-share-phase1" (mkShareHm [ "only-local.txt" ]);
+  shareActPhase2 = mkActivationScript "agents-share-phase2" (mkShareHm [
+    "only-local.txt"
+    "secret-cred.json"
+    "rel-secret.json"
+    "private-dir"
+  ]);
 
-  shareHmPhase2 = mkHome {
+  # Instance directories whose backup names collide, and a history file in a subdirectory.
+  nestedHistoryActivation = mkActivationScript "agents-share-nested-history" (mkHome {
     types.probe = probeType // {
       share = {
         enable = true;
         dir = ".agents/.probe";
-        exclude = [
-          "only-local.txt"
-          "secret-cred.json"
-          "rel-secret.json"
-          "private-dir"
-        ];
-        forceLinks = [ "config/extra.json" ];
-        discard = [ "drop-me.txt" ];
-        keepFirst = [ "*.sqlite" ];
-      };
-      files = {
-        "config/mcp_config.json" = {
-          scope = "config";
-          strategy = "overwrite";
-          settings.sharedMcp = true;
-        };
-        "inst-state.json" = {
-          scope = "instances";
-          settings.perInstance = true;
-        };
+        discard = [ "note" ];
+        history.file = "logs/history.jsonl";
       };
     };
     instances = {
-      "probe.one".dir = "teamA/leaf";
-      "probe.two".dir = "teamB/leaf";
+      "probe.a".dir = "team/a";
+      "probe.b".dir = "team__a";
+      "probe.c".dir = "_shared";
+      "probe.d".dir = "team__a-2";
     };
-  };
-  shareActPhase2 = mkActivationScript "agents-share-phase2" shareHmPhase2;
+  });
 
   shareReconcileCheck =
     pkgs.runCommand "agents-share-reconcile"
@@ -1273,6 +1327,7 @@ let
         nativeBuildInputs = [
           pkgs.coreutils
           pkgs.findutils
+          pkgs.gnugrep
           pkgs.jq
         ];
       }
@@ -1379,6 +1434,41 @@ let
           test "$(stat -c '%a' "$inst/private-dir/sub/data.txt")" = 600
           test "$(cat "$inst/private-dir/sub/data.txt")" = priv-nested
         done
+
+        export HOME="$TMPDIR/nested-home"
+        shared="$HOME/.agents/.probe"
+        dirs=(team/a team__a _shared team__a-2)
+        for i in "''${!dirs[@]}"; do
+          mkdir -p "$HOME/''${dirs[$i]}/logs"
+          printf '%s' "''${dirs[$i]}" > "$HOME/''${dirs[$i]}/note"
+          printf '{"timestamp":%s}\n{"timestamp":9}\n' "$((4 - i))" > "$HOME/''${dirs[$i]}/logs/history.jsonl"
+          printf '%s' "$i" > "$HOME/''${dirs[$i]}/logs/other.txt"
+        done
+        # The history behind a link stays where it is.
+        mkdir -p "$HOME/outside"
+        printf '{"timestamp":7}\n' > "$HOME/outside/history.jsonl"
+        ln -sf "$HOME/outside/history.jsonl" "$HOME/_shared/logs/history.jsonl"
+
+        DRY_RUN=1 ${nestedHistoryActivation} > nested-dry.log
+        test "$(grep -c "and merge its history into $shared/logs/history.jsonl" nested-dry.log)" = 2
+
+        ${nestedHistoryActivation}
+        jq -sce 'map(.timestamp) == [1, 3, 4, 9]' "$shared/logs/history.jsonl"
+        test "$(stat -c '%a' "$shared/logs/history.jsonl")" = 600
+        jq -sce 'map(.timestamp) == [7]' "$HOME/outside/history.jsonl"
+        broot=("$shared".backup-*)
+        test "''${#broot[@]}" = 1
+        test -f "''${broot[0]}/_shared/logs/history.jsonl"
+        test "$(cat "''${broot[0]}/team__a/note")" = team/a
+        test "$(cat "''${broot[0]}/team__a-3/note")" = team__a
+        test "$(cat "''${broot[0]}/_shared-2/note")" = _shared
+        test "$(cat "''${broot[0]}/team__a-2/note")" = team__a-2
+        for dir in "''${dirs[@]}"; do
+          test "$(readlink "$HOME/$dir/logs")" = "$shared/logs"
+        done
+        ${nestedHistoryActivation}
+        dry=$(DRY_RUN=1 ${nestedHistoryActivation})
+        test -z "$dry"
 
         touch "$out"
       '';
@@ -1498,7 +1588,8 @@ let
         ${unshareActs.twoLeft}
         test "$(cat "$two/note.txt")" = changed
         test "$(cat "$shared/note.txt")" = n
-        test -z "$(DRY_RUN=1 ${unshareActs.twoLeft})"
+        dry=$(DRY_RUN=1 ${unshareActs.twoLeft})
+        test -z "$dry"
 
         ${unshareActs.disabled}
         test "$(cat "$one/note.txt")" = n

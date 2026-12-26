@@ -168,6 +168,35 @@ let
 
   targetsByPath = lib.groupBy (e: e.target) allTargets;
 
+  # Activation deletes the previous warningsFile, also through an instance's link into
+  # the shared directory, so it must not be a file that holds anything else.
+  warningsFileConflicts = lib.filter (e: e.target == cfg.warningsFile) (
+    allTargets
+    ++ map (file: {
+      target = "${cfg.common.dir}/${file}";
+      source = "common.ensureFiles";
+    }) cfg.common.ensureFiles
+    ++ lib.concatLists (
+      lib.mapAttrsToList (
+        typeName: t:
+        let
+          sharedInstances = lib.filterAttrs (_: inst: inst.share) (instancesOf typeName);
+          files =
+            lib.optional (cfg.instructions != null) t.instructionsFile
+            ++ lib.attrNames (lib.filterAttrs (_: file: file.scope == "config") t.files)
+            ++ [ t.share.history.file ];
+        in
+        lib.concatMap (
+          dir:
+          map (file: {
+            target = "${dir}/${file}";
+            source = "types.${typeName} (${dir})";
+          }) files
+        ) ([ t.share.dir ] ++ lib.mapAttrsToList (_: inst: inst.dir) sharedInstances)
+      ) sharingTypes
+    )
+  );
+
   directoryAssertions =
     dirs:
     if dirs == [ ] then
@@ -202,6 +231,14 @@ map (path: {
     lib.concatMapStringsSep ", " (e: e.source) entries
   }";
 }) targetsByPath
+++ [
+  {
+    assertion = warningsFileConflicts == [ ];
+    message = "programs.agents.warningsFile: '${cfg.warningsFile}' is also used by ${
+      lib.concatStringsSep ", " (lib.unique (map (e: e.source) warningsFileConflicts))
+    }; use a separate path";
+  }
+]
 ++ lib.concatLists (
   lib.mapAttrsToList (name: entries: [
     {
