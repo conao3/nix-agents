@@ -1,0 +1,5 @@
+# Workflow execution time
+
+One recommendation for .github/workflows/ci.yml. Group pull request jobs by workflow and PR number and cancel superseded runs. Give master pushes unique groups to preserve every push check. Add a job timeout as a separate safeguard. For a 180 s job superseded at 60 s with cancellation taking 5 s, the saving is 115 runner seconds (180 - 60 - 5). A solitary run saves 0 s. This is a worked estimate excluding queue time. Measured savings from this audit are 0 s because workflows are unchanged.
+
+ci-macos.yml already cancels by workflow and ref and caps execution at 60 minutes. Its scheduled and manual runs target a different platform. Both workflows use a single matrix entry, tagged checkout and Nix installer actions matching actions.lock, and one nix develop --command make check. Neither specifies a persistent Nix store cache. Measure cold downloads and restore costs before adding one. No Cargo dependencies, forced single-job builds, duplicated check steps or explicit source builds of CI tools appear. Nix is unavailable for local workflow timing.

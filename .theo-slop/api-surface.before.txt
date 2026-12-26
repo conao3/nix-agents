@@ -1,0 +1,40 @@
+Static public surface at 474ae7f24200f04d36dde3e9be8c71aa459cde70
+Flake module aliases
+  homeManagerModules.{agents,default} and homeModules.{agents,default} -> ./default.nix
+Systems
+  x86_64-linux aarch64-linux aarch64-darwin
+Per system
+  devShells.default formatter checks
+  checks: formatting eval-minimal eval-practical eval-supported-agents eval-extras
+          readme-examples example validation mcp-render merge-and-formats
+          mcp-and-tokens share-reconcile unshare-and-backups dry-run
+          wrappers-and-activation pbt
+Home Manager argument agentsLib
+  force value | delete | migrate { from, to } | union items | without items
+Options relative to programs.agents
+  enable baseDir instructions warningsFile aliases.<name> zshFunctions.<name>
+  common.{dir,instructionsFile,directories,ensureFiles}
+  types.<type>.{package,executable,envVar,homeDir,instructionsFile}
+  types.<type>.share.{enable,dir,exclude,forceLinks,discard,keepFirst,backupKeep}
+  types.<type>.share.history.{file,sortKey}
+  types.<type>.mcp.{format,key,files,exclusive}
+    format = claude | codex | cursor | opencode | devin | agy
+  types.<type>.files.<name>.{scope,extraTargets,format,strategy,source,settings,onConflict}
+    scope = config | instances
+    format = json | toml
+    strategy = merge | overwrite | link
+    settings = attrset or ({ dir } -> attrset)
+    onConflict = warn | overwrite
+  instances.<name>.{type,dir,share,instructions,env,extraArgs}
+  instances.<name>.wrapper.{enable,makeWrapperArgs}
+  instances.<name>.extraWrappers.<exe>.{executable,makeWrapperArgs}
+  mcpServers.<name>.{url,command,args,env,headers,bearerTokenEnvVar,bearerTokenFile,enableFor,service}
+  mcpServers.<name>.service.{description,execStart,environment}
+Activation steps
+  agentsInstructions agentsDirs agentsCommon agentsShare agentsFiles
+Runtime
+  HOME selects the user directory. Set DRY_RUN to preview activation.
+  Instance executables, extra wrappers and aliases forward caller arguments.
+  Linux systemd user service <name>-mcp
+Make targets
+  check fmt

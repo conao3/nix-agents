@@ -1,0 +1,64 @@
+{
+  "base": "474ae7f24200f04d36dde3e9be8c71aa459cde70",
+  "stage": 1,
+  "source_and_test_files": 15,
+  "lines": 5404,
+  "findings": [
+    {
+      "id": 1,
+      "category": "Bug",
+      "location": "default.nix:774-779, validation.nix:85,121-169",
+      "title": "Warnings can erase managed settings",
+      "detail": "Set warningsFile to .probe/settings.json with homeDir .probe and a merge target settings.json. The path passes relative validation and is absent from duplicate target checks. After preflight, activation removes the log before merge reads the target again. Unmanaged keys disappear. Reserve the log path in target validation."
+    },
+    {
+      "id": 2,
+      "category": "Bug",
+      "location": "share.nix:244-245,303",
+      "title": "Backup names collide",
+      "detail": "Both team/a and team__a map to team__a. With note in discard and different contents in each profile, the second backup overwrites the first. The isolated reproduction below leaves only the second value. Use a reversible encoding and reserve _shared for shared history."
+    },
+    {
+      "id": 3,
+      "category": "Bug",
+      "location": "share.nix:247,305, validation.nix:95-100",
+      "title": "Nested history bypasses merging",
+      "detail": "history.file accepts logs/history.jsonl. The loop compares only top-level basenames, so logs follows directory reconciliation and competing history files never reach the JSONL merge. Validate a basename or implement nested merging."
+    },
+    {
+      "id": 4,
+      "category": "Test gap",
+      "location": "tests/default.nix:1501",
+      "title": "A silent failure passes the dry-run check",
+      "detail": "test -z checks stdout and masks the substitution exit status. A command that exits 1 with empty stdout passes. Assign output first under errexit, then check emptiness."
+    },
+    {
+      "id": 5,
+      "category": "Fixed sleep",
+      "location": "tests/default.nix:1183-1186",
+      "title": "FIFO observation depends on scheduling",
+      "detail": "The writer waits 0.2 s and the observer waits 0.08 s concurrently. The scan can miss the reader without failing. Use readiness and release signals and require observation. The writer exits normally and is not a cancellation victim."
+    },
+    {
+      "id": 6,
+      "category": "Duplicate logic",
+      "location": "default.nix:59-68, validation.nix:150-164",
+      "title": "Target expansion has two implementations",
+      "detail": "Both select config or instance directories and append extra targets. Share a target enumerator carrying source labels so validation covers exactly the paths activation writes."
+    },
+    {
+      "id": 7,
+      "category": "Duplicate fixture",
+      "location": "tests/default.nix:1207-1268",
+      "title": "Sharing phases repeat the same configuration",
+      "detail": "Only share.exclude differs. Parameterize the fixture by exclusions while keeping both activation phases and their assertions."
+    },
+    {
+      "id": 8,
+      "category": "Redundant validation",
+      "location": "validation.nix:232,243, options.nix",
+      "title": "Option types already reject empty strings",
+      "detail": "envVar uses strMatching with a mandatory initial character and mcp.key uses nonEmptyStr. Empty values fail type checking before these predicates can reject them. Keep the separate type name check."
+    }
+  ]
+}

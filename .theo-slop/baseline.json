@@ -1,0 +1,31 @@
+{
+  "base": "474ae7f24200f04d36dde3e9be8c71aa459cde70",
+  "environment": "Codex Cloud Linux",
+  "native": {
+    "command": "nix develop --command make check",
+    "exit": 127,
+    "status": "nix unavailable",
+    "runs": 0,
+    "wall_ns": null,
+    "flakiness": "unknown"
+  },
+  "smoke": {
+    "command": "Python block 1 in audit.md",
+    "tool": "jq-1.7",
+    "runs": 10,
+    "failures": 0,
+    "wall_ns": [
+      12137139,
+      8824434,
+      16200075,
+      16686577,
+      26408252,
+      16145903,
+      12083919,
+      16362127,
+      26761626,
+      6098907
+    ],
+    "clock": "perf_counter_ns around check_output including process startup"
+  }
+}
